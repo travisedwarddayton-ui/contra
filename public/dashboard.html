@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Contra</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app">
+
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="sidebar-logo">Contra</div>
+        <span class="sidebar-beta">Beta</span>
+      </div>
+
+      <div class="sidebar-section">Agents</div>
+      <div class="agent-list" id="agent-list">
+        <div class="agent-list-empty">Loading agents...</div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button class="sidebar-action" id="btn-integrations">
+          <span>⚙️</span>
+          <span>Integrations</span>
+        </button>
+        <button class="sidebar-action" id="btn-logout">
+          <span>↩</span>
+          <span>Sign out</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main -->
+    <main class="main" id="main-area">
+      <div class="empty-state" id="empty-state">
+        <div style="font-size:40px">✦</div>
+        <h2>Welcome to Contra</h2>
+        <p>Select an agent from the sidebar to get started, or connect integrations to unlock more agents.</p>
+      </div>
+    </main>
+
+  </div>
+
+  <!-- Onboarding modal (shown when onboardingStatus != 'active') -->
+  <div class="modal-overlay" id="onboarding-modal" style="display:none">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-step-indicator" id="step-dots"></div>
+        <div class="modal-title" id="ob-title"></div>
+        <div class="modal-subtitle" id="ob-subtitle"></div>
+      </div>
+      <div class="modal-body" id="ob-body"></div>
+      <div class="modal-footer" id="ob-footer"></div>
+    </div>
+  </div>
+
+  <!-- Integration settings modal -->
+  <div class="modal-overlay" id="integration-modal" style="display:none">
+    <div class="modal" style="max-width:640px">
+      <div class="modal-header" style="padding-bottom:0">
+        <div class="modal-title">Integrations</div>
+        <div class="modal-subtitle">Connect your data sources to unlock agents.</div>
+      </div>
+      <div class="modal-body" id="integration-modal-body"></div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="btn-close-integration-modal">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

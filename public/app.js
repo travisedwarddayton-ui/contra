@@ -1,0 +1,1271 @@
+/* Contra — dashboard app.js */
+
+/* ─── State ─────────────────────────────────────────────────────────────── */
+let me = null;          // /api/me response
+let agents = [];        // /api/agent list
+let activeAgent = null; // currently selected agent
+let chatHistory = [];   // [{ role, content }]
+let sending = false;
+
+/* ─── Init ───────────────────────────────────────────────────────────────── */
+(async () => {
+  try {
+    me = await apiFetch('/api/me');
+  } catch {
+    location.href = '/';
+    return;
+  }
+
+  // Wire sidebar actions
+  document.getElementById('btn-logout').addEventListener('click', () => {
+    location.href = '/auth/logout';
+  });
+  document.getElementById('btn-integrations').addEventListener('click', openIntegrationModal);
+  document.getElementById('btn-close-integration-modal').addEventListener('click', closeIntegrationModal);
+
+  // Check if onboarding is needed
+  if (me.onboardingStatus !== 'active') {
+    await showOnboarding();
+    return; // onboarding will call loadDashboard when complete
+  }
+
+  await loadDashboard();
+
+  // If redirected back after connecting an integration, re-open settings modal
+  const params = new URLSearchParams(location.search);
+  if (params.get('connected')) {
+    history.replaceState({}, '', '/dashboard.html');
+    await openIntegrationModal();
+  }
+
+  // Post-OAuth toast for add-inbox / reconnect / conflict
+  const accountsParam = params.get('accounts');
+  if (accountsParam) {
+    const address = params.get('address') || '';
+    history.replaceState({}, '', '/dashboard.html');
+    if (accountsParam === 'conflict') {
+      showToast(`That inbox (${address}) is already attached to a different account.`, 'error');
+    } else if (accountsParam === 'add-inbox') {
+      showToast(`Added ${address} — syncing in background.`, 'success');
+    } else if (accountsParam === 'reconnect') {
+      showToast(`Reconnected ${address}.`, 'success');
+    } else if (accountsParam === 'add-google-service') {
+      showToast(`Connected Google service as ${address}.`, 'success');
+    }
+    await openIntegrationModal();
+  }
+})();
+
+function showToast(message, kind = 'info') {
+  const existing = document.getElementById('toast');
+  if (existing) existing.remove();
+  const el = document.createElement('div');
+  el.id = 'toast';
+  el.className = `toast toast-${kind}`;
+  el.textContent = message;
+  document.body.appendChild(el);
+  setTimeout(() => { el.classList.add('toast-fade'); }, 3500);
+  setTimeout(() => { el.remove(); }, 4200);
+}
+
+/* ─── Dashboard ──────────────────────────────────────────────────────────── */
+async function loadDashboard() {
+  try {
+    agents = await apiFetch('/api/agents');
+  } catch {
+    agents = [];
+  }
+  renderSidebar();
+}
+
+function renderSidebar() {
+  const list = document.getElementById('agent-list');
+  if (agents.length === 0) {
+    list.innerHTML = '<div class="agent-list-empty">No agents yet. Connect integrations to unlock agents.</div>';
+    return;
+  }
+  list.innerHTML = agents.map(a => `
+    <button class="agent-item" data-id="${esc(a.agentId)}">
+      <span class="agent-icon">${esc(a.icon)}</span>
+      <span class="agent-name">${esc(a.name)}</span>
+    </button>
+  `).join('');
+  list.querySelectorAll('.agent-item').forEach(el => {
+    el.addEventListener('click', () => openAgent(el.dataset.id));
+  });
+}
+
+/* ─── Agent view router ──────────────────────────────────────────────────── */
+function openAgent(agentId) {
+  if (activeAgent?.agentId === agentId) return;
+  activeAgent = agents.find(a => a.agentId === agentId);
+  if (!activeAgent) return;
+  chatHistory = [];
+
+  document.querySelectorAll('.agent-item').forEach(el => {
+    el.classList.toggle('active', el.dataset.id === agentId);
+  });
+
+  if (agentId === 'email') {
+    renderEmailAgentView();
+  } else {
+    renderChatView();
+    if (activeAgent.autoBrief) handleSend(activeAgent.autoBrief, true);
+  }
+}
+
+/* ─── Email agent view ───────────────────────────────────────────────────── */
+function renderEmailAgentView() {
+  const main = document.getElementById('main-area');
+  main.innerHTML = `
+    <div class="email-agent-view">
+      <div class="email-inbox-panel">
+        <div class="email-inbox-header">
+          <span class="email-inbox-title">Inbox</span>
+          <span class="email-unread-badge" id="email-unread-badge"></span>
+        </div>
+        <div class="email-list" id="email-list">
+          <div class="email-list-loading">Loading emails…</div>
+        </div>
+      </div>
+      <div class="email-chat-panel">
+        <div class="chat-messages" id="chat-messages"></div>
+        <div class="chat-input-area">
+          <div class="chat-input-row">
+            <textarea class="chat-textarea" id="chat-input" rows="1"
+              placeholder="Ask about your inbox…"></textarea>
+            <button class="btn-send" id="btn-send" disabled>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="22" y1="2" x2="11" y2="13"></line>
+                <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+  wireChatInput();
+  loadEmailList();
+}
+
+async function loadEmailList() {
+  try {
+    const data = await apiFetch('/api/emails?limit=50');
+    const badge = document.getElementById('email-unread-badge');
+    if (badge && data.unread > 0) badge.textContent = `${data.unread} unread`;
+
+    const list = document.getElementById('email-list');
+    if (!list) return;
+    if (!data.emails.length) {
+      list.innerHTML = '<div class="email-list-empty">No emails found.</div>';
+      return;
+    }
+    list.innerHTML = data.emails.map(e => `
+      <div class="email-row${e.isRead ? '' : ' unread'}" data-id="${esc(e.messageId)}">
+        <div class="email-row-dot"></div>
+        <div class="email-row-body">
+          <div class="email-row-top">
+            ${sourceIcon(e.source)}
+            <span class="email-row-sender">${esc(e.fromName || e.fromAddress)}</span>
+            <span class="email-row-time">${relativeTime(e.receivedAt)}</span>
+          </div>
+          <div class="email-row-subject">${esc(e.subject)}</div>
+          <div class="email-row-snippet">${esc(e.snippet || '')}</div>
+        </div>
+      </div>
+    `).join('');
+    list.querySelectorAll('.email-row').forEach(el =>
+      el.addEventListener('click', () => openEmailModal(el.dataset.id))
+    );
+  } catch (err) {
+    const list = document.getElementById('email-list');
+    if (list) list.innerHTML = `<div class="email-list-empty">Failed to load: ${err.message}</div>`;
+  }
+}
+
+/* ─── Email modal ────────────────────────────────────────────────────────── */
+let currentModalMessageId = null;
+
+function openEmailModal(messageId) {
+  currentModalMessageId = messageId;
+  // Remove any existing modal
+  closeEmailModal();
+
+  const overlay = document.createElement('div');
+  overlay.className = 'email-modal-overlay';
+  overlay.id = 'email-modal-overlay';
+  overlay.innerHTML = `
+    <div class="email-modal" id="email-modal">
+      <div class="email-modal-top">
+        <div class="email-modal-meta" id="modal-meta">
+          <div class="email-modal-meta-loading">Loading…</div>
+        </div>
+        <button class="email-modal-close" id="email-modal-close">✕</button>
+      </div>
+      <div class="email-modal-content">
+        <div class="email-modal-body" id="modal-body"></div>
+        <div class="email-modal-draft-panel">
+          <div class="email-modal-draft-header">✦ Draft reply</div>
+          <div class="email-modal-draft-body" id="modal-draft" spellcheck="true">
+            <span class="draft-generating">Generating…</span>
+          </div>
+          <div class="email-modal-draft-actions">
+            <button class="btn-draft-secondary" id="btn-copy-draft" onclick="copyDraft()">Copy</button>
+            <button class="btn-draft-primary" id="btn-send-draft" onclick="sendDraft()" disabled>Send</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+
+  overlay.addEventListener('click', e => { if (e.target === overlay) closeEmailModal(); });
+  document.getElementById('email-modal-close').addEventListener('click', closeEmailModal);
+
+  loadEmailAndDraft(messageId);
+}
+
+function closeEmailModal() {
+  const el = document.getElementById('email-modal-overlay');
+  if (el) el.remove();
+}
+
+async function loadEmailAndDraft(messageId) {
+  try {
+    const email = await apiFetch(`/api/emails/${messageId}`);
+
+    const meta = document.getElementById('modal-meta');
+    if (meta) meta.innerHTML = `
+      <div class="modal-from">
+        ${sourceIcon(email.source)}
+        <strong>${esc(email.fromName || email.fromAddress)}</strong>
+        ${email.fromName ? `<span class="modal-from-addr">&lt;${esc(email.fromAddress)}&gt;</span>` : ''}
+      </div>
+      <div class="modal-subject">${esc(email.subject)}</div>
+      <div class="modal-date">${new Date(email.receivedAt).toLocaleString()}</div>
+    `;
+
+    const body = document.getElementById('modal-body');
+    if (body) body.textContent = email.bodyText || email.snippet || '';
+
+    streamDraft(email);
+  } catch (err) {
+    const meta = document.getElementById('modal-meta');
+    if (meta) meta.textContent = `Error: ${err.message}`;
+  }
+}
+
+async function streamDraft(email) {
+  const draftEl = document.getElementById('modal-draft');
+  if (!draftEl) return;
+  draftEl.innerHTML = '';
+
+  const prompt = `Write a short, direct reply to the email below. Rules:
+- 2–4 sentences, plain language, no fluff.
+- Answer or acknowledge what they asked. Propose a next step if one is obvious.
+- No greeting ("Hi X,"), no sign-off ("Best,"), no subject line, no preamble.
+- Output only the reply body as plain text. No markdown, no bullets.
+
+From: ${email.fromName || email.fromAddress} <${email.fromAddress}>
+Subject: ${email.subject}
+Date: ${new Date(email.receivedAt).toLocaleString()}
+---
+${email.bodyText || email.snippet}`;
+
+  let draftText = '';
+  let streamError = null;
+  try {
+    const response = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ message: prompt, agentId: activeAgent.agentId, history: [] }),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        let event; try { event = JSON.parse(line.slice(6)); } catch { continue; }
+        if (event.type === 'text_delta') {
+          draftText += event.delta;
+          if (draftEl) draftEl.textContent = draftText;
+        } else if (event.type === 'error') {
+          streamError = event.message || 'Agent stream error';
+        }
+      }
+    }
+
+    if (streamError && !draftText) throw new Error(streamError);
+
+    // Stream done — hand control to the user: editable + Send enabled
+    if (draftEl) {
+      draftEl.contentEditable = 'true';
+      draftEl.focus();
+    }
+    const sendBtn = document.getElementById('btn-send-draft');
+    if (sendBtn) sendBtn.disabled = false;
+  } catch (err) {
+    if (draftEl) {
+      draftEl.innerHTML = `<span class="draft-error">Could not generate draft: ${esc(err.message)}</span>`;
+    }
+  }
+}
+
+function copyDraft() {
+  const text = document.getElementById('modal-draft')?.innerText ?? '';
+  navigator.clipboard.writeText(text).then(() => {
+    const btn = document.getElementById('btn-copy-draft');
+    if (btn) { btn.textContent = 'Copied!'; setTimeout(() => { btn.textContent = 'Copy'; }, 1500); }
+  });
+}
+
+async function sendDraft() {
+  const btn = document.getElementById('btn-send-draft');
+  const draftEl = document.getElementById('modal-draft');
+  if (!btn || btn.disabled || !draftEl || !currentModalMessageId) return;
+
+  const body = (draftEl.innerText || '').trim();
+  if (!body) return;
+
+  btn.disabled = true;
+  draftEl.contentEditable = 'false';
+  const originalLabel = btn.textContent;
+  btn.textContent = 'Sending…';
+
+  try {
+    await apiFetch(`/api/emails/${currentModalMessageId}/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ body }),
+    });
+    btn.textContent = 'Sent ✓';
+    setTimeout(closeEmailModal, 900);
+  } catch (err) {
+    btn.textContent = originalLabel;
+    btn.disabled = false;
+    draftEl.contentEditable = 'true';
+    alert(`Send failed: ${err.message}`);
+  }
+}
+
+/* ─── Standard chat view ─────────────────────────────────────────────────── */
+function renderChatView() {
+  const main = document.getElementById('main-area');
+  main.innerHTML = `
+    <div class="chat-view">
+      <div class="chat-header">
+        <span class="chat-header-icon">${esc(activeAgent.icon)}</span>
+        <div>
+          <div class="chat-header-name">${esc(activeAgent.name)}</div>
+          <div class="chat-header-hint">${esc(activeAgent.hint || '')}</div>
+        </div>
+      </div>
+      <div class="chat-messages" id="chat-messages"></div>
+      <div class="chat-input-area">
+        <div class="chat-input-row">
+          <textarea class="chat-textarea" id="chat-input" rows="1"
+            placeholder="${esc(activeAgent.hint || 'Ask me anything…')}"></textarea>
+          <button class="btn-send" id="btn-send" disabled>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="22" y1="2" x2="11" y2="13"></line>
+              <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+  wireChatInput();
+}
+
+function wireChatInput() {
+  const input = document.getElementById('chat-input');
+  const btnSend = document.getElementById('btn-send');
+  if (!input || !btnSend) return;
+  input.addEventListener('input', () => {
+    input.style.height = 'auto';
+    input.style.height = Math.min(input.scrollHeight, 160) + 'px';
+    btnSend.disabled = input.value.trim().length === 0 || sending;
+  });
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      if (!btnSend.disabled) handleSend(input.value.trim());
+    }
+  });
+  btnSend.addEventListener('click', () => {
+    if (!btnSend.disabled) handleSend(input.value.trim());
+  });
+}
+
+/* ─── Helpers ────────────────────────────────────────────────────────────── */
+function relativeTime(iso) {
+  const diff = Date.now() - new Date(iso).getTime();
+  const m = Math.floor(diff / 60000);
+  if (m < 60) return m <= 1 ? 'just now' : `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
+}
+
+async function handleSend(text, hidden = false) {
+  if (!text || sending) return;
+  sending = true;
+
+  if (!hidden) {
+    appendMsg('user', text);
+    const input = document.getElementById('chat-input');
+    if (input) { input.value = ''; input.style.height = 'auto'; }
+    const btn = document.getElementById('btn-send');
+    if (btn) btn.disabled = true;
+  }
+
+  chatHistory.push({ role: 'user', content: text });
+
+  // Always show typing indicator (including autoBrief)
+  const typingId = 'typing-' + Date.now();
+  appendTyping(typingId);
+
+  let agentBubble = null;  // streaming text target
+  let fullText = '';
+
+  try {
+    const response = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({
+        message: text,
+        agentId: activeAgent.agentId,
+        history: chatHistory.slice(0, -1),
+      }),
+    });
+
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        let event;
+        try { event = JSON.parse(line.slice(6)); } catch { continue; }
+
+        if (event.type === 'tool_progress') {
+          updateTypingStatus(typingId, event.message);
+
+        } else if (event.type === 'text_delta') {
+          if (!agentBubble) {
+            removeEl(typingId);
+            agentBubble = appendMsgStreaming();
+          }
+          fullText += event.delta;
+          agentBubble.innerHTML = renderMarkdown(fullText);
+          scrollChat();
+
+        } else if (event.type === 'done') {
+          removeEl(typingId);
+          if (!agentBubble && event.full_text) {
+            appendMsg('agent', event.full_text);
+            fullText = event.full_text;
+          }
+          chatHistory.push({ role: 'assistant', content: fullText });
+
+        } else if (event.type === 'error') {
+          removeEl(typingId);
+          appendMsg('agent', `Something went wrong: ${event.message}`);
+        }
+      }
+    }
+  } catch (err) {
+    removeEl(typingId);
+    appendMsg('agent', `Sorry, something went wrong: ${err.message}`);
+  }
+
+  sending = false;
+  const btn = document.getElementById('btn-send');
+  if (btn) btn.disabled = false;
+}
+
+function appendMsg(role, content) {
+  const msgs = document.getElementById('chat-messages');
+  if (!msgs) return;
+  const div = document.createElement('div');
+  div.className = `msg msg-${role}`;
+  div.innerHTML = `<div class="msg-bubble">${renderMarkdown(content)}</div>`;
+  msgs.appendChild(div);
+  scrollChat();
+}
+
+// Creates an agent bubble and returns its inner content element for streaming updates
+function appendMsgStreaming() {
+  const msgs = document.getElementById('chat-messages');
+  if (!msgs) return null;
+  const div = document.createElement('div');
+  div.className = 'msg msg-agent';
+  const bubble = document.createElement('div');
+  bubble.className = 'msg-bubble';
+  div.appendChild(bubble);
+  msgs.appendChild(div);
+  scrollChat();
+  return bubble;
+}
+
+function appendTyping(id) {
+  const msgs = document.getElementById('chat-messages');
+  if (!msgs) return;
+  const div = document.createElement('div');
+  div.className = 'msg msg-agent';
+  div.id = id;
+  div.innerHTML = `<div class="msg-bubble typing-indicator"><span></span><span></span><span></span><span class="typing-status"></span></div>`;
+  msgs.appendChild(div);
+  scrollChat();
+}
+
+function updateTypingStatus(id, message) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const status = el.querySelector('.typing-status');
+  if (status) status.textContent = message;
+}
+
+function scrollChat() {
+  const msgs = document.getElementById('chat-messages');
+  if (msgs) msgs.scrollTop = msgs.scrollHeight;
+}
+
+function removeEl(id) {
+  const el = document.getElementById(id);
+  if (el) el.remove();
+}
+
+/* ─── Simple markdown renderer ───────────────────────────────────────────── */
+function renderMarkdown(text) {
+  // Escape HTML first
+  let s = text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+
+  // Code blocks
+  s = s.replace(/```[\w]*\n?([\s\S]*?)```/g, (_, code) =>
+    `<pre><code>${code.trim()}</code></pre>`);
+  // Inline code
+  s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+  // Bold
+  s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  // Italic
+  s = s.replace(/\*(.+?)\*/g, '<em>$1</em>');
+  // Headings
+  s = s.replace(/^### (.+)$/gm, '<h4>$1</h4>');
+  s = s.replace(/^## (.+)$/gm, '<h3>$1</h3>');
+  s = s.replace(/^# (.+)$/gm, '<h2>$1</h2>');
+  // Unordered list
+  s = s.replace(/^\s*[-*] (.+)$/gm, '<li>$1</li>');
+  s = s.replace(/(<li>.*<\/li>\n?)+/g, m => `<ul>${m}</ul>`);
+  // Paragraphs (double newline)
+  s = s.split(/\n\n+/).map(p => {
+    if (p.startsWith('<')) return p;
+    return `<p>${p.replace(/\n/g, '<br>')}</p>`;
+  }).join('');
+
+  return s;
+}
+
+/* ─── Onboarding ─────────────────────────────────────────────────────────── */
+const OB_STEPS = [
+  { title: 'Set up your organisation', subtitle: 'Tell us about your team so we can configure your agents.' },
+  { title: 'Connect your data sources', subtitle: 'Connect at least one integration to unlock your first agents.' },
+];
+
+let obStep = 0;
+
+async function showOnboarding() {
+  obStep = (me.onboardingStatus === 'integrating') ? 1 : 0;
+  document.getElementById('onboarding-modal').style.display = 'flex';
+  renderObStep();
+}
+
+function renderObStep() {
+  const step = OB_STEPS[obStep];
+  renderStepDots(OB_STEPS.length, obStep);
+  document.getElementById('ob-title').textContent = step.title;
+  document.getElementById('ob-subtitle').textContent = step.subtitle;
+  if (obStep === 0) renderObOrg();
+  else renderObIntegrations();
+}
+
+function renderStepDots(total, current) {
+  const container = document.getElementById('step-dots');
+  container.innerHTML = Array.from({ length: total }, (_, i) =>
+    `<div class="step-dot${i <= current ? ' done' : ''}"></div>`
+  ).join('');
+}
+
+/* Step 1 — org form */
+function renderObOrg() {
+  const body = document.getElementById('ob-body');
+  const industries = [
+    'Restaurant / Food & Beverage', 'Retail', 'Hospitality',
+    'Healthcare', 'Professional Services', 'Finance',
+    'Real Estate', 'Technology', 'Other'
+  ];
+  body.innerHTML = `
+    <div class="form-group">
+      <label class="form-label">Organisation name</label>
+      <input class="form-input" id="ob-org-name" type="text" placeholder="Acme Corp" value="${esc(me.orgName || '')}" />
+    </div>
+    <div class="form-group">
+      <label class="form-label">Industry</label>
+      <select class="form-select" id="ob-industry">
+        <option value="">Select an industry…</option>
+        ${industries.map(i => `<option value="${i}"${me.industry === i ? ' selected' : ''}>${i}</option>`).join('')}
+      </select>
+    </div>
+  `;
+
+  const footer = document.getElementById('ob-footer');
+  footer.innerHTML = `<button class="btn btn-primary" id="ob-org-next">Continue →</button>`;
+  document.getElementById('ob-org-next').addEventListener('click', submitObOrg);
+}
+
+async function submitObOrg() {
+  const orgName = document.getElementById('ob-org-name').value.trim();
+  const industry = document.getElementById('ob-industry').value;
+  if (!orgName || !industry) {
+    alert('Please fill in both fields.');
+    return;
+  }
+  const btn = document.getElementById('ob-org-next');
+  btn.disabled = true;
+  btn.textContent = 'Saving…';
+  try {
+    await apiFetch('/api/onboarding/org', {
+      method: 'POST',
+      body: JSON.stringify({ orgName, industry }),
+    });
+    me.orgName = orgName;
+    me.industry = industry;
+    me.onboardingStatus = 'integrating';
+    obStep = 1;
+    renderObStep();
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = 'Continue →';
+    alert('Failed to save: ' + err.message);
+  }
+}
+
+/* Step 2 — integration marketplace */
+let integrations = [];
+let pendingCreds = {}; // integrationId -> { key: value }
+
+// Filter + search state for the marketplace UI
+let marketSearch = '';
+let marketCategory = 'all';
+
+async function renderObIntegrations() {
+  const body = document.getElementById('ob-body');
+  body.innerHTML = '<div style="color:#888;font-size:13px">Loading integrations…</div>';
+
+  const footer = document.getElementById('ob-footer');
+  footer.innerHTML = `
+    <button class="btn btn-ghost" id="ob-back-btn">← Back</button>
+    <button class="btn btn-primary" id="ob-finish-btn">Let's go →</button>
+  `;
+  document.getElementById('ob-back-btn').addEventListener('click', () => {
+    obStep = 0; renderObStep();
+  });
+  document.getElementById('ob-finish-btn').addEventListener('click', finishOnboarding);
+
+  try {
+    integrations = await apiFetch('/api/onboarding/integrations');
+  } catch {
+    body.innerHTML = '<div style="color:#f00">Failed to load integrations.</div>';
+    return;
+  }
+
+  renderIntegrationGrid(body);
+}
+
+function renderIntegrationGrid(container) {
+  const filtered = filterIntegrations(integrations, marketSearch, marketCategory);
+  const categories = uniqueCategories(integrations);
+
+  container.innerHTML = `
+    <div class="market-controls">
+      <div class="market-search">
+        <span class="market-search-icon">🔍</span>
+        <input type="search" id="market-search-input"
+               placeholder="Search integrations (e.g. stripe, accounting, whatsapp)…"
+               value="${esc(marketSearch)}"
+               autocomplete="off" />
+        ${marketSearch ? '<button class="market-search-clear" id="market-search-clear" title="Clear">✕</button>' : ''}
+      </div>
+      <div class="market-category-chips">
+        <button class="cat-chip${marketCategory === 'all' ? ' active' : ''}" data-cat="all">All</button>
+        ${categories.map(cat => `
+          <button class="cat-chip${marketCategory === cat ? ' active' : ''}" data-cat="${esc(cat)}">${esc(catLabel(cat))}</button>
+        `).join('')}
+      </div>
+      <div class="market-summary">${filtered.length} of ${integrations.length}</div>
+    </div>
+
+    ${filtered.length === 0 ? `
+      <div class="market-empty">No integrations match your search. Try a different term or category.</div>
+    ` : `
+      <div class="integration-grid">
+        ${filtered.map(renderIntegrationCard).join('')}
+      </div>
+    `}
+    <div id="cred-form-area" style="margin-top:16px"></div>
+  `;
+
+  // Search input
+  const searchInput = container.querySelector('#market-search-input');
+  if (searchInput) {
+    searchInput.addEventListener('input', (e) => {
+      marketSearch = e.target.value;
+      renderIntegrationGrid(container);
+      // Preserve focus + cursor after re-render
+      const refocus = container.querySelector('#market-search-input');
+      if (refocus) {
+        refocus.focus();
+        refocus.setSelectionRange(refocus.value.length, refocus.value.length);
+      }
+    });
+  }
+  const searchClear = container.querySelector('#market-search-clear');
+  if (searchClear) {
+    searchClear.addEventListener('click', () => {
+      marketSearch = '';
+      renderIntegrationGrid(container);
+    });
+  }
+
+  // Category chips
+  container.querySelectorAll('.cat-chip').forEach(chip => {
+    chip.addEventListener('click', () => {
+      marketCategory = chip.dataset.cat;
+      renderIntegrationGrid(container);
+    });
+  });
+
+  // Per-card-body click (main row only): connect fresh / credential form
+  container.querySelectorAll('.integration-card:not(.disabled)').forEach(card => {
+    const main = card.querySelector('.integration-card-main');
+    if (!main) return;
+    main.addEventListener('click', (e) => {
+      if (e.target.closest('.integration-action')) return;
+      if (e.target.closest('.inbox-row')) return;
+      handleIntegrationClick(card);
+    });
+  });
+
+  // Integration-level disconnect (non-email only — email uses per-account actions)
+  container.querySelectorAll('[data-action="disconnect-integration"]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      disconnectIntegration(btn.dataset.id);
+    });
+  });
+
+  // Per-inbox actions
+  container.querySelectorAll('[data-action="inbox-reconnect"]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      reconnectInbox(btn.dataset.accountId);
+    });
+  });
+  container.querySelectorAll('[data-action="inbox-resync"]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      resyncInbox(btn.dataset.accountId);
+    });
+  });
+  container.querySelectorAll('[data-action="inbox-disconnect"]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      disconnectInbox(btn.dataset.accountId, btn.dataset.address);
+    });
+  });
+
+  // + Add another inbox
+  container.querySelectorAll('[data-action="add-inbox"]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      addInbox(btn.dataset.provider);
+    });
+  });
+}
+
+function renderIntegrationCard(intg) {
+  const isEmail = intg.category === 'email';
+  const hasAccounts = Array.isArray(intg.accounts) && intg.accounts.length > 0;
+
+  const stateBadge = intg.comingSoon
+    ? '<span class="integration-badge badge-soon">Coming soon</span>'
+    : intg.needsReauth
+      ? `<span class="integration-badge badge-reauth">Reconnect needed</span>`
+      : intg.connected
+        ? (isEmail && hasAccounts
+            ? `<span class="integration-badge badge-connected">${intg.accounts.length} inbox${intg.accounts.length > 1 ? 'es' : ''}</span>`
+            : '<span class="integration-badge badge-connected">Connected</span>')
+        : '';
+
+  const complexityBadge = renderComplexityBadge(intg.onboardingComplexity, intg.authType);
+  const countryBadge = intg.countryHint === 'ES' ? '<span class="integration-flag" title="Spain-first integration">🇪🇸</span>' : '';
+
+  // For non-email integrations that are connected, keep the single ✕ action
+  const nonEmailActions = (intg.connected && !intg.comingSoon && !isEmail)
+    ? `<div class="integration-actions">
+         <button class="integration-action integration-action-disconnect" data-action="disconnect-integration" data-id="${esc(intg.id)}" title="Disconnect">✕</button>
+       </div>`
+    : '';
+
+  const mainRow = `
+    <div class="integration-card-main">
+      <span class="integration-icon">${esc(intg.icon)}</span>
+      <div class="integration-info">
+        <div class="integration-name-row">
+          <span class="integration-name">${esc(intg.name)}</span>
+          ${countryBadge}
+        </div>
+        <div class="integration-desc">${esc(intg.description)}</div>
+        <div class="integration-badges">
+          ${stateBadge}
+          ${complexityBadge}
+        </div>
+      </div>
+      ${nonEmailActions || (intg.connected ? '<span class="integration-check">✓</span>' : '')}
+    </div>
+  `;
+
+  const subbody = (isEmail && intg.connected && hasAccounts)
+    ? renderInboxList(intg)
+    : '';
+
+  // A card is truly `.disabled` (muted, unclickable) only when it has no
+  // guidance path. Partner integrations with guidance stay active — clicking
+  // opens the guidance modal.
+  const hasGuidance = !!intg.guidance || intg.authType === 'partner';
+  const isDisabled = intg.comingSoon && !hasGuidance;
+  const isGated = intg.comingSoon && hasGuidance;
+
+  return `
+    <div class="integration-card${intg.connected ? ' connected' : ''}${isDisabled ? ' disabled' : ''}${isGated ? ' gated' : ''}${intg.needsReauth ? ' needs-reauth' : ''}"
+         data-id="${esc(intg.id)}"
+         data-auth="${esc(intg.authType)}"
+         data-category="${esc(intg.category)}"
+         data-complexity="${esc(intg.onboardingComplexity || 'instant')}">
+      ${mainRow}
+      ${subbody}
+    </div>
+  `;
+}
+
+function renderComplexityBadge(complexity, authType) {
+  if (authType === 'partner' || complexity === 'partner-approval') {
+    return '<span class="integration-badge badge-complexity-partner" title="Requires partner contract or out-of-band approval">Partner approval</span>';
+  }
+  if (complexity === 'oauth-review') {
+    return '<span class="integration-badge badge-complexity-review" title="Requires provider app review before production use">App review</span>';
+  }
+  if (complexity === 'cert-install') {
+    return '<span class="integration-badge badge-complexity-cert" title="Requires digital certificate installation">Cert install</span>';
+  }
+  return '';
+}
+
+function filterIntegrations(list, search, category) {
+  const q = search.trim().toLowerCase();
+  return list.filter(i => {
+    if (category !== 'all' && i.category !== category) return false;
+    if (!q) return true;
+    const hay = [
+      i.name,
+      i.description,
+      i.category,
+      i.countryHint,
+      ...(i.tags || []),
+    ].filter(Boolean).join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+function uniqueCategories(list) {
+  const set = new Set(list.map(i => i.category));
+  // Preserve a sensible display order
+  const order = ['email', 'comms', 'finance', 'payments', 'pos', 'reservations',
+                 'delivery', 'marketing', 'reviews', 'scheduling', 'docs',
+                 'crm', 'data', 'ecommerce', 'hr', 'banking'];
+  return order.filter(c => set.has(c));
+}
+
+function catLabel(cat) {
+  const map = {
+    email: 'Email', comms: 'Messaging', finance: 'Finance', payments: 'Payments',
+    pos: 'POS', reservations: 'Reservations', delivery: 'Delivery',
+    marketing: 'Marketing', reviews: 'Reviews', scheduling: 'Calendar',
+    docs: 'Docs', crm: 'CRM', data: 'Data', ecommerce: 'E-commerce',
+    hr: 'HR', banking: 'Banking',
+  };
+  return map[cat] || cat;
+}
+
+function renderInboxList(intg) {
+  const canAddMore = intg.id === 'gmail'; // outlook add-inbox not yet wired
+  const rows = intg.accounts.map(acc => {
+    const stateLabel = acc.needsReauth
+      ? `<span class="inbox-state inbox-state-reauth" title="${esc(acc.reauthReason || '')}">reconnect needed</span>`
+      : acc.lastSyncAt
+        ? `<span class="inbox-state">synced ${relativeTime(acc.lastSyncAt)}</span>`
+        : '<span class="inbox-state">syncing…</span>';
+
+    const reconnectBtn = intg.id === 'gmail'
+      ? `<button class="inbox-action" data-action="inbox-reconnect" data-account-id="${esc(acc.accountId)}" title="Reconnect">↻</button>`
+      : '';
+
+    return `
+      <div class="inbox-row${acc.needsReauth ? ' inbox-needs-reauth' : ''}">
+        <div class="inbox-meta">
+          <div class="inbox-address">${esc(acc.address)}</div>
+          ${stateLabel}
+        </div>
+        <div class="inbox-actions">
+          ${reconnectBtn}
+          <button class="inbox-action" data-action="inbox-resync" data-account-id="${esc(acc.accountId)}" title="Resync now">⟳</button>
+          <button class="inbox-action inbox-action-danger" data-action="inbox-disconnect" data-account-id="${esc(acc.accountId)}" data-address="${esc(acc.address)}" title="Disconnect">✕</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  const addRow = canAddMore
+    ? `<button class="inbox-add-row" data-action="add-inbox" data-provider="${esc(intg.id)}">+ Add another ${esc(intg.name)} inbox</button>`
+    : '';
+
+  return `
+    <div class="integration-subbody">
+      ${rows}
+      ${addRow}
+    </div>
+  `;
+}
+
+function relativeTime(iso) {
+  if (!iso) return 'never';
+  const t = typeof iso === 'string' ? new Date(iso).getTime() : iso;
+  const diff = Date.now() - t;
+  if (diff < 60_000) return 'just now';
+  if (diff < 3600_000) return Math.floor(diff / 60_000) + 'm ago';
+  if (diff < 86400_000) return Math.floor(diff / 3600_000) + 'h ago';
+  return Math.floor(diff / 86400_000) + 'd ago';
+}
+
+function addInbox(provider) {
+  if (provider !== 'gmail') {
+    alert(`Add-inbox not yet supported for ${provider}.`);
+    return;
+  }
+  apiFetch('/api/accounts/gmail/add')
+    .then(data => { location.href = data.authUrl; })
+    .catch(err => alert('Could not start add-inbox: ' + err.message));
+}
+
+function reconnectInbox(accountId) {
+  apiFetch(`/api/accounts/${accountId}/reconnect`, { method: 'POST' })
+    .then(data => { location.href = data.authUrl; })
+    .catch(err => alert('Reconnect failed: ' + err.message));
+}
+
+async function resyncInbox(accountId) {
+  try {
+    await apiFetch(`/api/accounts/${accountId}/resync`, { method: 'POST' });
+    showToast('Resync queued.', 'success');
+  } catch (err) {
+    alert('Resync failed: ' + err.message);
+  }
+}
+
+async function disconnectInbox(accountId, address) {
+  if (!confirm(`Disconnect ${address}? Emails already synced will be kept.`)) return;
+  try {
+    await apiFetch(`/api/accounts/${accountId}`, { method: 'DELETE' });
+    // Refresh the integrations view
+    integrations = await apiFetch('/api/integrations');
+    const body = document.getElementById('integration-modal-body') || document.getElementById('ob-body');
+    if (body) renderIntegrationGrid(body);
+    showToast(`Disconnected ${address}.`, 'success');
+  } catch (err) {
+    alert('Disconnect failed: ' + err.message);
+  }
+}
+
+function handleIntegrationClick(card) {
+  const id = card.dataset.id;
+  const authType = card.dataset.auth;
+  const category = card.dataset.category;
+  const intg = integrations.find(i => i.id === id);
+  if (!intg) return;
+
+  // Coming-soon / partner-approval → show guidance modal instead of form
+  if (intg.comingSoon || authType === 'partner') {
+    showGuidanceModal(id);
+    return;
+  }
+
+  // Email integrations manage accounts inline (sub-list)
+  if (category === 'email') {
+    if (!intg.connected) {
+      if (id === 'gmail') return addInbox('gmail');
+      if (id === 'outlook') {
+        apiFetch(`/api/integrations/${id}/auth`)
+          .then(data => { location.href = data.authUrl; })
+          .catch(err => alert('OAuth error: ' + err.message));
+        return;
+      }
+    }
+    return;
+  }
+
+  // Already connected & healthy → no-op on card body click (use ✕ to disconnect)
+  if (intg.connected) return;
+
+  if (authType === 'oauth2') {
+    apiFetch(`/api/integrations/${id}/auth`).then(data => {
+      location.href = data.authUrl;
+    }).catch(err => alert('OAuth error: ' + err.message));
+    return;
+  }
+
+  // apikey / credentials — fetch the field schema from server and render a form
+  showCredForm(id);
+}
+
+async function showCredForm(id) {
+  const area = document.getElementById('cred-form-area');
+  const intg = integrations.find(i => i.id === id);
+  area.innerHTML = `<div style="color:#888;font-size:13px">Loading ${esc(intg?.name || id)} form…</div>`;
+
+  let schema;
+  try {
+    schema = await apiFetch(`/api/integrations/${id}/schema`);
+  } catch (err) {
+    area.innerHTML = `<div style="color:#b91c1c">Failed to load schema: ${esc(err.message)}</div>`;
+    return;
+  }
+
+  const fields = schema.fields || [];
+  area.innerHTML = `
+    <div class="cred-form">
+      <div class="cred-form-title">
+        ${esc(intg?.icon || '')} Connect ${esc(intg?.name || id)}
+      </div>
+      ${intg?.docsUrl ? `<div class="cred-form-docs">📘 <a href="${esc(intg.docsUrl)}" target="_blank" rel="noopener">Provider docs</a></div>` : ''}
+      ${fields.map(f => `
+        <div class="form-group">
+          <label class="form-label" for="cred-${esc(id)}-${esc(f.key)}">
+            ${esc(f.label)}${f.required ? ' *' : ''}
+          </label>
+          <input class="form-input" id="cred-${esc(id)}-${esc(f.key)}"
+                 type="${f.type === 'password' ? 'password' : 'text'}"
+                 placeholder="${esc(f.placeholder || f.label)}"
+                 autocomplete="off"
+                 spellcheck="false" />
+          ${f.helpText ? `<div class="form-help">${esc(f.helpText)}</div>` : ''}
+        </div>
+      `).join('')}
+      <div class="cred-form-error" id="cred-form-error" style="display:none"></div>
+      <div class="cred-form-actions">
+        <button class="btn btn-primary btn-sm" id="cred-save-btn">Connect</button>
+        <button class="btn btn-ghost btn-sm"   id="cred-cancel-btn">Cancel</button>
+      </div>
+    </div>
+  `;
+
+  const errBox = document.getElementById('cred-form-error');
+  const showError = (msg) => {
+    if (!errBox) return;
+    errBox.textContent = msg;
+    errBox.style.display = 'block';
+  };
+
+  document.getElementById('cred-cancel-btn').addEventListener('click', () => { area.innerHTML = ''; });
+  document.getElementById('cred-save-btn').addEventListener('click', async () => {
+    if (errBox) errBox.style.display = 'none';
+    const creds = {};
+    for (const f of fields) {
+      const v = (document.getElementById(`cred-${id}-${f.key}`)?.value || '').trim();
+      if (f.required && !v) {
+        showError(`${f.label} is required.`);
+        return;
+      }
+      creds[f.key] = v;
+    }
+    const btn = document.getElementById('cred-save-btn');
+    btn.disabled = true; btn.textContent = 'Validating…';
+    try {
+      await apiFetch(`/api/integrations/${id}/credentials`, {
+        method: 'POST',
+        body: JSON.stringify(creds),
+      });
+      if (intg) intg.connected = true;
+      // Refresh full state from server (reflects validation outcome)
+      try { integrations = await apiFetch('/api/integrations'); } catch {}
+      renderIntegrationGrid(document.getElementById('ob-body') || document.getElementById('integration-modal-body'));
+      showToast(`Connected ${intg?.name || id}.`, 'success');
+    } catch (err) {
+      btn.disabled = false; btn.textContent = 'Connect';
+      showError(err.message || 'Failed to connect.');
+    }
+  });
+}
+
+async function showGuidanceModal(id) {
+  let data;
+  try {
+    data = await apiFetch(`/api/integrations/${id}/guidance`);
+  } catch (err) {
+    alert('Could not load guidance: ' + err.message);
+    return;
+  }
+  const existing = document.getElementById('guidance-modal-overlay');
+  if (existing) existing.remove();
+
+  const overlay = document.createElement('div');
+  overlay.className = 'guidance-modal-overlay';
+  overlay.id = 'guidance-modal-overlay';
+  const complexityLabel = {
+    'partner-approval': 'Partner approval required',
+    'oauth-review':     'Provider app review required',
+    'cert-install':     'Digital certificate required',
+    'instant':          '',
+  }[data.onboardingComplexity] || '';
+
+  overlay.innerHTML = `
+    <div class="guidance-modal">
+      <div class="guidance-modal-header">
+        <div class="guidance-modal-title">${esc(data.name)}</div>
+        <button class="guidance-modal-close" id="guidance-modal-close">✕</button>
+      </div>
+      ${complexityLabel ? `<div class="guidance-modal-complexity">${esc(complexityLabel)}</div>` : ''}
+      <div class="guidance-modal-body">${esc(data.guidance)}</div>
+      ${data.docsUrl ? `
+        <div class="guidance-modal-footer">
+          <a class="btn btn-primary btn-sm" href="${esc(data.docsUrl)}" target="_blank" rel="noopener">Open provider docs ↗</a>
+          <button class="btn btn-ghost btn-sm" id="guidance-modal-ack">Got it</button>
+        </div>
+      ` : `
+        <div class="guidance-modal-footer">
+          <button class="btn btn-primary btn-sm" id="guidance-modal-ack">Got it</button>
+        </div>
+      `}
+    </div>
+  `;
+  document.body.appendChild(overlay);
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) overlay.remove(); });
+  document.getElementById('guidance-modal-close').addEventListener('click', () => overlay.remove());
+  document.getElementById('guidance-modal-ack').addEventListener('click', () => overlay.remove());
+}
+
+async function disconnectIntegration(id) {
+  if (!confirm('Disconnect this integration?')) return;
+  try {
+    await apiFetch(`/api/integrations/${id}`, { method: 'DELETE' });
+    const intg = integrations.find(i => i.id === id);
+    if (intg) intg.connected = false;
+    renderIntegrationGrid(document.getElementById('ob-body') || document.getElementById('integration-modal-body'));
+  } catch (err) {
+    alert('Failed to disconnect: ' + err.message);
+  }
+}
+
+async function finishOnboarding() {
+  const connected = integrations.filter(i => i.connected);
+  if (connected.length === 0) {
+    alert('Connect at least one integration to continue.');
+    return;
+  }
+  const btn = document.getElementById('ob-finish-btn');
+  btn.disabled = true; btn.textContent = 'Setting up…';
+  try {
+    await apiFetch('/api/onboarding/complete', { method: 'POST' });
+    document.getElementById('onboarding-modal').style.display = 'none';
+    me.onboardingStatus = 'active';
+    await loadDashboard();
+  } catch (err) {
+    btn.disabled = false; btn.textContent = "Let's go →";
+    alert('Setup failed: ' + err.message);
+  }
+}
+
+/* ─── Integration settings modal ─────────────────────────────────────────── */
+async function openIntegrationModal() {
+  const modal = document.getElementById('integration-modal');
+  const body = document.getElementById('integration-modal-body');
+  modal.style.display = 'flex';
+  body.innerHTML = '<div style="color:#888;font-size:13px;padding:8px 0">Loading…</div>';
+
+  try {
+    integrations = await apiFetch('/api/integrations');
+  } catch {
+    body.innerHTML = '<div style="color:#f00">Failed to load integrations.</div>';
+    return;
+  }
+
+  renderIntegrationGrid(body);
+}
+
+function closeIntegrationModal() {
+  document.getElementById('integration-modal').style.display = 'none';
+}
+
+/* ─── Utilities ──────────────────────────────────────────────────────────── */
+async function apiFetch(url, opts = {}) {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...opts.headers },
+    credentials: 'same-origin',
+    ...opts,
+  });
+  if (res.status === 401) { location.href = '/'; throw new Error('Unauthorized'); }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+function esc(str) {
+  if (str == null) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function sourceIcon(source) {
+  if (source === 'gmail')   return '<span class="source-icon source-icon-gmail" title="Gmail">G</span>';
+  if (source === 'outlook') return '<span class="source-icon source-icon-outlook" title="Outlook">O</span>';
+  return '';
+}

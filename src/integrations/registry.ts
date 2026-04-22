@@ -1,0 +1,393 @@
+import type { IntegrationMeta, ConnectedIntegration, EmailAccount } from '../core/types.js';
+import { integrationsCol } from '../core/db/mongo.js';
+import { listAccountsByTenant } from '../core/email-accounts.js';
+
+// ---------------------------------------------------------------------------
+// Full integration catalog
+// ---------------------------------------------------------------------------
+
+export const INTEGRATION_CATALOG: IntegrationMeta[] = [
+  // ─── Email ────────────────────────────────────────────────────────────────
+  {
+    id: 'gmail',
+    name: 'Gmail',
+    icon: '📧',
+    description: 'Google Workspace email inbox.',
+    authType: 'oauth2',
+    category: 'email',
+    comingSoon: false,
+    onboardingComplexity: 'instant',
+    tags: ['google', 'workspace', 'mail', 'inbox'],
+    docsUrl: 'https://developers.google.com/gmail/api',
+  },
+  {
+    id: 'outlook',
+    name: 'Outlook',
+    icon: '📨',
+    description: 'Microsoft 365 / Exchange Online email inbox.',
+    authType: 'oauth2',
+    category: 'email',
+    comingSoon: false,
+    onboardingComplexity: 'instant',
+    tags: ['microsoft', '365', 'mail', 'inbox', 'exchange'],
+    docsUrl: 'https://learn.microsoft.com/en-us/graph/api/resources/mail-api-overview',
+  },
+
+  // ─── Finance (Spain-first) ────────────────────────────────────────────────
+  {
+    id: 'holded',
+    name: 'Holded',
+    icon: '📘',
+    description: 'Spanish accounting: invoices, expenses, VAT, chart of accounts.',
+    authType: 'apikey',
+    category: 'finance',
+    comingSoon: false,
+    onboardingComplexity: 'instant',
+    countryHint: 'ES',
+    tags: ['accounting', 'spain', 'españa', 'invoicing', 'iva', 'vat', 'contabilidad'],
+    docsUrl: 'https://developers.holded.com/',
+  },
+
+  // ─── Payments ─────────────────────────────────────────────────────────────
+  {
+    id: 'stripe',
+    name: 'Stripe',
+    icon: '💳',
+    description: 'Online payments, subscriptions, revenue, customers.',
+    authType: 'apikey',
+    category: 'payments',
+    comingSoon: false,
+    onboardingComplexity: 'instant',
+    tags: ['payments', 'online', 'subscriptions', 'checkout', 'charges', 'cards'],
+    docsUrl: 'https://stripe.com/docs/keys',
+  },
+
+  // ─── Reservations ─────────────────────────────────────────────────────────
+  {
+    id: 'thefork',
+    name: 'TheFork',
+    icon: '🍴',
+    description: 'Reservations, covers, no-shows, reviews (Spain & EU).',
+    authType: 'apikey',
+    category: 'reservations',
+    comingSoon: false,
+    onboardingComplexity: 'instant',
+    countryHint: 'ES',
+    tags: ['reservations', 'bookings', 'reviews', 'restaurant', 'spain'],
+    docsUrl: 'https://partners.thefork.com/',
+  },
+
+  // ─── Scheduling & Docs (Google services; reuse Google OAuth) ──────────────
+  {
+    id: 'google_calendar',
+    name: 'Google Calendar',
+    icon: '📅',
+    description: 'Events, reservations, staff shifts, deliveries calendar.',
+    authType: 'oauth2',
+    category: 'scheduling',
+    comingSoon: false,
+    onboardingComplexity: 'instant',
+    tags: ['calendar', 'schedule', 'events', 'google', 'workspace'],
+    docsUrl: 'https://developers.google.com/calendar',
+  },
+  {
+    id: 'google_drive',
+    name: 'Google Drive',
+    icon: '📁',
+    description: 'Invoices, menus, supplier contracts — searchable document store.',
+    authType: 'oauth2',
+    category: 'docs',
+    comingSoon: false,
+    onboardingComplexity: 'instant',
+    tags: ['drive', 'docs', 'files', 'google', 'workspace'],
+    docsUrl: 'https://developers.google.com/drive',
+  },
+
+  // ─── Marketing / Reputation (Google) ──────────────────────────────────────
+  {
+    id: 'google_business',
+    name: 'Google Business Profile',
+    icon: '🏪',
+    description: 'Local listing, reviews, profile insights, posts.',
+    authType: 'oauth2',
+    category: 'reviews',
+    comingSoon: false,
+    onboardingComplexity: 'oauth-review',
+    tags: ['reviews', 'local', 'seo', 'gmb', 'google', 'maps'],
+    docsUrl: 'https://developers.google.com/my-business',
+    guidance: 'Google Business Profile API access requires one-time provider approval via the Business Profile API form. Fill the form, wait for approval (typically 7–10 days), and this integration will connect via your existing Google account.',
+  },
+
+  // ─── Marketing / Social (Meta family — partner review) ────────────────────
+  {
+    id: 'meta_business',
+    name: 'Meta Business',
+    icon: '🟦',
+    description: 'Facebook Pages, Ads Manager, Catalog insights (Meta).',
+    authType: 'partner',
+    category: 'marketing',
+    comingSoon: true,
+    onboardingComplexity: 'oauth-review',
+    tags: ['facebook', 'meta', 'ads', 'pages', 'marketing'],
+    docsUrl: 'https://developers.facebook.com/docs/marketing-apis',
+    guidance: 'Meta Business API requires an App in Meta for Developers with advanced access to business_management, pages_read_engagement, ads_read. Advanced access requires Meta App Review, including data-use justification and a demo video. Expect 2–4 weeks.',
+  },
+  {
+    id: 'instagram_business',
+    name: 'Instagram Business',
+    icon: '📸',
+    description: 'Post performance, DMs, comments, audience insights.',
+    authType: 'partner',
+    category: 'marketing',
+    comingSoon: true,
+    onboardingComplexity: 'oauth-review',
+    tags: ['instagram', 'social', 'posts', 'engagement', 'meta'],
+    docsUrl: 'https://developers.facebook.com/docs/instagram-api',
+    guidance: 'Instagram Business API is part of the Meta Graph API. Requires a Facebook Page linked to the Instagram Business account + Meta App Review for instagram_basic, instagram_manage_insights, pages_show_list scopes.',
+  },
+  {
+    id: 'whatsapp_business',
+    name: 'WhatsApp Business',
+    icon: '💬',
+    description: 'Spanish restaurants take orders here. Messages + templates.',
+    authType: 'partner',
+    category: 'comms',
+    comingSoon: true,
+    onboardingComplexity: 'partner-approval',
+    countryHint: 'ES',
+    tags: ['whatsapp', 'messaging', 'orders', 'spain', 'meta', 'cloud api'],
+    docsUrl: 'https://developers.facebook.com/docs/whatsapp/cloud-api/',
+    guidance: 'WhatsApp Business Cloud API requires (1) a WhatsApp Business Account (WABA), (2) a verified phone number not used on any personal WhatsApp, (3) a Meta Business verification, (4) message templates pre-approved by Meta for outbound use. Inbound/reply messages are unrestricted once set up. Typical setup: 3–10 days.',
+  },
+
+  // ─── Delivery (Spain-first + global) ──────────────────────────────────────
+  {
+    id: 'glovo',
+    name: 'Glovo',
+    icon: '🛵',
+    description: 'Spanish food delivery orders, commissions, cancellations.',
+    authType: 'partner',
+    category: 'delivery',
+    comingSoon: true,
+    onboardingComplexity: 'partner-approval',
+    countryHint: 'ES',
+    tags: ['delivery', 'glovo', 'spain', 'orders', 'commissions'],
+    docsUrl: 'https://partners.glovoapp.com/',
+    guidance: 'Glovo Partner API is gated to existing Glovo Partners with a signed contract. Request access via Glovo Partner Portal; your account manager provisions an API key. No self-service signup.',
+  },
+  {
+    id: 'uber_eats',
+    name: 'Uber Eats',
+    icon: '🥡',
+    description: 'Order volume, rating, payouts across Uber Eats.',
+    authType: 'partner',
+    category: 'delivery',
+    comingSoon: true,
+    onboardingComplexity: 'oauth-review',
+    tags: ['delivery', 'uber', 'eats', 'orders'],
+    docsUrl: 'https://developer.uber.com/docs/eats',
+    guidance: 'Uber Eats API requires an approved app in the Uber Developer Portal with Eats Marketplace scopes. Production access requires Uber review of a demo + business case. Sandbox is immediately available for development.',
+  },
+  {
+    id: 'just_eat',
+    name: 'Just Eat',
+    icon: '🍱',
+    description: 'Orders, payouts, availability across Just Eat Takeaway.',
+    authType: 'partner',
+    category: 'delivery',
+    comingSoon: true,
+    onboardingComplexity: 'partner-approval',
+    tags: ['delivery', 'just eat', 'takeaway', 'orders'],
+    docsUrl: 'https://developers.just-eat.com/',
+    guidance: 'Just Eat Takeaway partner API is contract-gated. Integration through their Partner Portal requires an existing restaurant contract + a signed API addendum. No public self-service path.',
+  },
+
+  // ─── CRM / Data (Phase 2) ────────────────────────────────────────────────
+  {
+    id: 'salesforce',
+    name: 'Salesforce',
+    icon: '☁️',
+    description: 'CRM, pipeline & accounts.',
+    authType: 'oauth2',
+    category: 'crm',
+    comingSoon: true,
+    onboardingComplexity: 'instant',
+    tags: ['crm', 'sales', 'pipeline', 'accounts', 'leads'],
+    docsUrl: 'https://developer.salesforce.com/docs/apis',
+  },
+  {
+    id: 'hubspot',
+    name: 'HubSpot',
+    icon: '🟠',
+    description: 'CRM & marketing hub.',
+    authType: 'oauth2',
+    category: 'crm',
+    comingSoon: true,
+    onboardingComplexity: 'instant',
+    tags: ['crm', 'marketing', 'inbound', 'deals'],
+    docsUrl: 'https://developers.hubspot.com/',
+  },
+  {
+    id: 'snowflake',
+    name: 'Snowflake',
+    icon: '❄️',
+    description: 'Cloud data warehouse for BI and custom datasets.',
+    authType: 'credentials',
+    category: 'data',
+    comingSoon: true,
+    onboardingComplexity: 'instant',
+    tags: ['warehouse', 'bi', 'sql', 'data', 'analytics'],
+    docsUrl: 'https://docs.snowflake.com/',
+  },
+  {
+    id: 'quickbooks',
+    name: 'QuickBooks',
+    icon: '💼',
+    description: 'US/global accounting & invoicing.',
+    authType: 'oauth2',
+    category: 'finance',
+    comingSoon: true,
+    onboardingComplexity: 'instant',
+    tags: ['accounting', 'qbo', 'intuit', 'invoicing'],
+    docsUrl: 'https://developer.intuit.com/app/developer/qbo/docs/get-started',
+  },
+
+  // ─── POS / Restaurant ops (existing) ──────────────────────────────────────
+  {
+    id: 'toast',
+    name: 'Toast POS',
+    icon: '🍞',
+    description: 'Point-of-sale & order data.',
+    authType: 'apikey',
+    category: 'pos',
+    comingSoon: false,
+    onboardingComplexity: 'instant',
+    tags: ['pos', 'orders', 'restaurant', 'toast'],
+    docsUrl: 'https://doc.toasttab.com/',
+  },
+  {
+    id: 'r365',
+    name: 'Restaurant365',
+    icon: '🏪',
+    description: 'Restaurant accounting & labor (US-focused).',
+    authType: 'credentials',
+    category: 'finance',
+    comingSoon: false,
+    onboardingComplexity: 'instant',
+    tags: ['accounting', 'labor', 'restaurant', 'r365'],
+    docsUrl: 'https://www.restaurant365.com/',
+  },
+];
+
+// ---------------------------------------------------------------------------
+// Catalog accessor
+// ---------------------------------------------------------------------------
+
+export function getAllIntegrations(): IntegrationMeta[] {
+  return INTEGRATION_CATALOG;
+}
+
+// ---------------------------------------------------------------------------
+// Connected integrations (per tenant)
+// ---------------------------------------------------------------------------
+
+export async function getConnectedIntegrations(tenantId: string): Promise<ConnectedIntegration[]> {
+  const col = await integrationsCol(tenantId);
+  return col.find({}, { projection: { _id: 0 } }).toArray() as Promise<ConnectedIntegration[]>;
+}
+
+export async function markConnected(
+  tenantId: string,
+  integrationId: string,
+  config: Record<string, any> = {},
+): Promise<void> {
+  const col = await integrationsCol(tenantId);
+  const now = new Date();
+
+  await col.updateOne(
+    { integrationId },
+    {
+      $set: {
+        tenantId,       // kept for debuggability
+        integrationId,
+        config,
+        lastSyncAt: null,
+        updatedAt: now,
+      },
+      $setOnInsert: { connectedAt: now },
+    },
+    { upsert: true },
+  );
+}
+
+export async function markDisconnected(tenantId: string, integrationId: string): Promise<void> {
+  const col = await integrationsCol(tenantId);
+  await col.deleteOne({ integrationId });
+}
+
+
+export async function isIntegrationConnected(
+  tenantId: string,
+  integrationId: string,
+): Promise<boolean> {
+  const col = await integrationsCol(tenantId);
+  const count = await col.countDocuments({ integrationId });
+  return count > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Marketplace view — catalog + connected status for a tenant
+// ---------------------------------------------------------------------------
+
+export interface MarketplaceIntegrationView extends IntegrationMeta {
+  connected: boolean;
+  /** For email integrations: the per-tenant inboxes attached. */
+  accounts?: Array<Pick<EmailAccount, 'accountId' | 'address' | 'isConnected' | 'lastSyncAt' | 'needsReauth' | 'reauthReason'>>;
+  /** Rolled up from accounts — any inbox in reauth state flags the card. */
+  needsReauth?: boolean;
+}
+
+// Note: getMarketplaceView already spreads ...meta, so guidance/docsUrl/
+// tags/countryHint/onboardingComplexity all pass through to the client.
+
+export async function getMarketplaceView(
+  tenantId: string,
+): Promise<MarketplaceIntegrationView[]> {
+  const connected = await getConnectedIntegrations(tenantId);
+  const connectedIds = new Set(connected.map((c) => c.integrationId));
+
+  // Email accounts split by provider for the email integrations
+  const accounts = await listAccountsByTenant(tenantId);
+  const accountsByProvider = new Map<string, typeof accounts>();
+  for (const a of accounts) {
+    const list = accountsByProvider.get(a.provider) ?? [];
+    list.push(a);
+    accountsByProvider.set(a.provider, list);
+  }
+
+  return INTEGRATION_CATALOG.map<MarketplaceIntegrationView>((meta) => {
+    const providerAccounts = accountsByProvider.get(meta.id);
+    if (providerAccounts && providerAccounts.length > 0) {
+      const liveAccounts = providerAccounts.filter(a => a.isConnected);
+      const anyNeedsReauth = liveAccounts.some(a => a.needsReauth);
+      return {
+        ...meta,
+        connected: liveAccounts.length > 0,
+        ...(liveAccounts.length > 0 ? {
+          accounts: liveAccounts.map(a => ({
+            accountId:    a.accountId,
+            address:      a.address,
+            isConnected:  a.isConnected,
+            lastSyncAt:   a.lastSyncAt,
+            ...(a.needsReauth ? { needsReauth: true, reauthReason: a.reauthReason } : {}),
+          })),
+          ...(anyNeedsReauth ? { needsReauth: true } : {}),
+        } : {}),
+      };
+    }
+    return {
+      ...meta,
+      connected: connectedIds.has(meta.id),
+    };
+  });
+}

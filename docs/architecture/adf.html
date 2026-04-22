@@ -1,0 +1,1891 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="" xml:lang="">
+<head>
+  <meta charset="utf-8" />
+  <meta name="generator" content="pandoc" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
+  <meta name="author" content="Travis Dayton" />
+  <meta name="dcterms.date" content="2026-04-22" />
+  <title>Contra Analytical Platform</title>
+  <style>
+    code{white-space: pre-wrap;}
+    span.smallcaps{font-variant: small-caps;}
+    span.underline{text-decoration: underline;}
+    div.column{display: inline-block; vertical-align: top; width: 50%;}
+    div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+    ul.task-list{list-style: none;}
+    pre > code.sourceCode { white-space: pre; position: relative; }
+    pre > code.sourceCode > span { display: inline-block; line-height: 1.25; }
+    pre > code.sourceCode > span:empty { height: 1.2em; }
+    .sourceCode { overflow: visible; }
+    code.sourceCode > span { color: inherit; text-decoration: inherit; }
+    div.sourceCode { margin: 1em 0; }
+    pre.sourceCode { margin: 0; }
+    @media screen {
+    div.sourceCode { overflow: auto; }
+    }
+    @media print {
+    pre > code.sourceCode { white-space: pre-wrap; }
+    pre > code.sourceCode > span { text-indent: -5em; padding-left: 5em; }
+    }
+    pre.numberSource code
+      { counter-reset: source-line 0; }
+    pre.numberSource code > span
+      { position: relative; left: -4em; counter-increment: source-line; }
+    pre.numberSource code > span > a:first-child::before
+      { content: counter(source-line);
+        position: relative; left: -1em; text-align: right; vertical-align: baseline;
+        border: none; display: inline-block;
+        -webkit-touch-callout: none; -webkit-user-select: none;
+        -khtml-user-select: none; -moz-user-select: none;
+        -ms-user-select: none; user-select: none;
+        padding: 0 4px; width: 4em;
+        color: #aaaaaa;
+      }
+    pre.numberSource { margin-left: 3em; border-left: 1px solid #aaaaaa;  padding-left: 4px; }
+    div.sourceCode
+      {   }
+    @media screen {
+    pre > code.sourceCode > span > a:first-child::before { text-decoration: underline; }
+    }
+    code span.al { color: #ff0000; font-weight: bold; } /* Alert */
+    code span.an { color: #60a0b0; font-weight: bold; font-style: italic; } /* Annotation */
+    code span.at { color: #7d9029; } /* Attribute */
+    code span.bn { color: #40a070; } /* BaseN */
+    code span.bu { } /* BuiltIn */
+    code span.cf { color: #007020; font-weight: bold; } /* ControlFlow */
+    code span.ch { color: #4070a0; } /* Char */
+    code span.cn { color: #880000; } /* Constant */
+    code span.co { color: #60a0b0; font-style: italic; } /* Comment */
+    code span.cv { color: #60a0b0; font-weight: bold; font-style: italic; } /* CommentVar */
+    code span.do { color: #ba2121; font-style: italic; } /* Documentation */
+    code span.dt { color: #902000; } /* DataType */
+    code span.dv { color: #40a070; } /* DecVal */
+    code span.er { color: #ff0000; font-weight: bold; } /* Error */
+    code span.ex { } /* Extension */
+    code span.fl { color: #40a070; } /* Float */
+    code span.fu { color: #06287e; } /* Function */
+    code span.im { } /* Import */
+    code span.in { color: #60a0b0; font-weight: bold; font-style: italic; } /* Information */
+    code span.kw { color: #007020; font-weight: bold; } /* Keyword */
+    code span.op { color: #666666; } /* Operator */
+    code span.ot { color: #007020; } /* Other */
+    code span.pp { color: #bc7a00; } /* Preprocessor */
+    code span.sc { color: #4070a0; } /* SpecialChar */
+    code span.ss { color: #bb6688; } /* SpecialString */
+    code span.st { color: #4070a0; } /* String */
+    code span.va { color: #19177c; } /* Variable */
+    code span.vs { color: #4070a0; } /* VerbatimString */
+    code span.wa { color: #60a0b0; font-weight: bold; font-style: italic; } /* Warning */
+    .display.math{display: block; text-align: center; margin: 0.5rem auto;}
+  </style>
+  <link rel="stylesheet" href="adf.css" />
+  <!--[if lt IE 9]>
+    <script src="//cdnjs.cloudflare.com/ajax/libs/html5shiv/3.7.3/html5shiv-printshiv.min.js"></script>
+  <![endif]-->
+</head>
+<body>
+<header id="title-block-header">
+<h1 class="title">Contra Analytical Platform</h1>
+<p class="subtitle">Architecture Definition Document (TOGAF ADM)</p>
+<p class="author">Travis Dayton</p>
+<p class="date">2026-04-22</p>
+</header>
+<h1 id="architecture-definition-document">Architecture Definition Document</h1>
+<p><strong>System:</strong> Contra — tenant-scoped analytical agent platform for diverse systems of record <strong>Framework:</strong> TOGAF 9.2 ADM <strong>Version:</strong> 1.0 (Initial Architecture Definition) <strong>Status:</strong> Candidate — awaiting sign-off on Preliminary and Phase A</p>
+<hr />
+<h2 id="document-conventions">Document Conventions</h2>
+<ul>
+<li><strong>Building Block (BB)</strong>: reusable, self-contained architecture unit (Architecture BB = logical; Solution BB = implemented).</li>
+<li><strong>ABB / SBB</strong>: Architecture / Solution Building Block.</li>
+<li><strong>SOR</strong>: System of Record — any upstream data source the platform ingests or queries live (Gmail, Outlook, Toast, R365, Stripe, HubSpot, Snowflake, etc.).</li>
+<li><strong>Canonical Entity</strong>: a domain-neutral schema (Email, Order, Transaction, Deal, …) that all SOR adapters map onto.</li>
+<li><strong>Primitive</strong>: one of six typed analytical operations (<code>trend</code>, <code>rank</code>, <code>distribution</code>, <code>anomaly</code>, <code>funnel</code>, <code>cohort</code>).</li>
+<li><strong>Card</strong>: single output artifact — the only object that crosses the agent ↔︎ UI boundary.</li>
+<li><strong>Rule</strong>: a declarative condition → prescription bound to a canonical entity.</li>
+</ul>
+<hr />
+<h1 id="preliminary-phase-framework-principles">Preliminary Phase — Framework &amp; Principles</h1>
+<h2 id="p.1-purpose">P.1 Purpose</h2>
+<p>Establish the governance frame, architecture principles, and scope boundaries for the analytical platform before any Phase A work begins. Subsequent phases inherit from this phase; changes to it trigger an Architecture Change Management (Phase H) review.</p>
+<h2 id="p.2-scope">P.2 Scope</h2>
+<table>
+<colgroup>
+<col style="width: 34%" />
+<col style="width: 65%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>In scope</th>
+<th>Out of scope (v1)</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Multi-tenant analytics over diverse SOR data</td>
+<td>Writing data back to SORs beyond email reply</td>
+</tr>
+<tr class="even">
+<td>Agent orchestration of analytical primitives</td>
+<td>Tenant-authored custom metrics</td>
+</tr>
+<tr class="odd">
+<td>Declarative prescription rules</td>
+<td>Tenant-authored rules</td>
+</tr>
+<tr class="even">
+<td>Automated visualisations via constrained spec</td>
+<td>Open-ended Vega/Plotly freestyling</td>
+</tr>
+<tr class="odd">
+<td>Progressive coverage (live + indexed)</td>
+<td>Real-time streaming analytics</td>
+</tr>
+<tr class="even">
+<td>Per-inbox OAuth + auto-refresh</td>
+<td>Multi-user-per-tenant RBAC (v2)</td>
+</tr>
+</tbody>
+</table>
+<h2 id="p.3-architecture-principles">P.3 Architecture Principles</h2>
+<p>Ten principles. Each has a rationale and an implication. These are the durable invariants — anything that violates a principle requires a dispensation tracked in the Architecture Repository.</p>
+<table>
+<colgroup>
+<col style="width: 7%" />
+<col style="width: 28%" />
+<col style="width: 28%" />
+<col style="width: 34%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>#</th>
+<th>Principle</th>
+<th>Rationale</th>
+<th>Implication</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>AP-01</td>
+<td><strong>Canonical-first</strong></td>
+<td>New SOR = adapter, never new primitive code</td>
+<td>Every primitive reads canonical entities, never SOR APIs directly</td>
+</tr>
+<tr class="even">
+<td>AP-02</td>
+<td><strong>Tenant isolation at the DB boundary</strong></td>
+<td>Reduces query-time leakage risk to near zero</td>
+<td>Per-tenant Mongo DB + FalkorDB graph; tenantId from session, never from request body</td>
+</tr>
+<tr class="odd">
+<td>AP-03</td>
+<td><strong>Single output contract</strong></td>
+<td>Predictable UI, predictable agent output</td>
+<td>All agent outputs are <code>Card</code> objects; no raw prose tables</td>
+</tr>
+<tr class="even">
+<td>AP-04</td>
+<td><strong>Constrained visual spec</strong></td>
+<td>Visual quality is a feature, not a hope</td>
+<td>Six chart types; house style baked into renderer; agent cannot override</td>
+</tr>
+<tr class="odd">
+<td>AP-05</td>
+<td><strong>Grounded prescriptions</strong></td>
+<td>Ungrounded LLM recs lose trust</td>
+<td>Rules produce prescriptions; LLM tailors wording only</td>
+</tr>
+<tr class="even">
+<td>AP-06</td>
+<td><strong>Progressive coverage</strong></td>
+<td>Value before full sync</td>
+<td>Primitives declare <code>live-ok</code> / <code>indexed-required</code>; cards carry coverage</td>
+</tr>
+<tr class="odd">
+<td>AP-07</td>
+<td><strong>Auditability end-to-end</strong></td>
+<td>Numbers must be defensible</td>
+<td>Every Card carries provenance: sources, window, row count, primitive, params</td>
+</tr>
+<tr class="even">
+<td>AP-08</td>
+<td><strong>Additive schema evolution</strong></td>
+<td>SOR and primitive churn is continuous</td>
+<td>Card <code>version</code> is load-bearing; migrations required for breaking changes</td>
+</tr>
+<tr class="odd">
+<td>AP-09</td>
+<td><strong>Declarative over imperative</strong></td>
+<td>Rules, joins, metrics are reviewed like data, not code</td>
+<td>Metric catalogs, rules, joins, projections live in typed declarative files</td>
+</tr>
+<tr class="even">
+<td>AP-10</td>
+<td><strong>Locked primitive surface</strong></td>
+<td>Quality is inversely proportional to primitive count</td>
+<td>Six primitives locked for v1; expansion requires Phase H review</td>
+</tr>
+</tbody>
+</table>
+<h2 id="p.4-governance-model">P.4 Governance Model</h2>
+<ul>
+<li><strong>Architecture Board</strong>: Travis (Chief Architect), plus future tech leads as team scales. Weekly review during active ADM cycles, bi-weekly steady state.</li>
+<li><strong>Architecture Contracts</strong>: each Phase E work package signs an Architecture Contract (§G.2) committing to specific ABBs, SLOs, and review gates.</li>
+<li><strong>Architecture Repository</strong> layout:
+<ul>
+<li><code>docs/architecture/adf.md</code> (this document)</li>
+<li><code>docs/architecture/principles.md</code> (extracted §P.3 for linkability)</li>
+<li><code>docs/architecture/decisions/NNNN-&lt;slug&gt;.md</code> (ADRs)</li>
+<li><code>docs/architecture/bricks/</code> (ABB/SBB definitions)</li>
+<li><code>docs/architecture/contracts/</code> (Phase-G contracts per work package)</li>
+</ul></li>
+</ul>
+<h2 id="p.5-tailoring-of-togaf">P.5 Tailoring of TOGAF</h2>
+<p>Adaptations for a single-architect small-team context:</p>
+<ul>
+<li>Phases B–D run concurrently rather than sequentially; a Phase-C change that invalidates Phase B escalates immediately.</li>
+<li>Phase F (Migration Planning) is reduced to a compressed work-package plan (§F) because v1 has no legacy to migrate from.</li>
+<li>Phase G (Governance) is enforced via PR review + Architecture Contracts + automated compliance checks in CI, not a separate Architecture Board meeting cadence.</li>
+</ul>
+<hr />
+<h1 id="phase-a-architecture-vision">Phase A — Architecture Vision</h1>
+<h2 id="a.1-vision-statement">A.1 Vision Statement</h2>
+<blockquote>
+<p>Contra turns any connected system of record into actionable intelligence within minutes — auditable, visually polished, prescriptive — without requiring pre-built dashboards per SOR or per tenant.</p>
+</blockquote>
+<h2 id="a.2-strategic-drivers">A.2 Strategic Drivers</h2>
+<ol type="1">
+<li><strong>Time-to-value</strong>: agent must deliver signal on day one of SOR connection, not after full historical sync.</li>
+<li><strong>Long-tail SOR diversity</strong>: tenants connect unpredictable combinations (bakery POS + Spanish accounting + Gmail + bespoke CRM). Bespoke-per-SOR is economically infeasible.</li>
+<li><strong>Prescriptive vs descriptive</strong>: tenants want “what should I do” not “here’s a chart.” Generic LLM prescriptions lose trust; grounded rule-driven prescriptions build it.</li>
+<li><strong>Visual trust</strong>: in crowded SMB-analytics space, visual polish carries perceived quality. Weak visuals kill pilots regardless of model quality.</li>
+<li><strong>Operator economics</strong>: one architect, LLM costs, and cache discipline must deliver margin at SMB price points.</li>
+</ol>
+<h2 id="a.3-stakeholders-and-concerns">A.3 Stakeholders and Concerns</h2>
+<table>
+<colgroup>
+<col style="width: 35%" />
+<col style="width: 27%" />
+<col style="width: 37%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Stakeholder</th>
+<th>Concerns</th>
+<th>Addressed in</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Tenant operator (owner)</td>
+<td>“Does this help me decide today?”</td>
+<td>Prescriptions (§C2), auto-dashboard (§C2), progressive coverage (§C1)</td>
+</tr>
+<tr class="even">
+<td>Tenant admin</td>
+<td>“Which inboxes / SORs are attached? Who can see what?”</td>
+<td>Account management (§C2), tenant isolation (§P.3 AP-02)</td>
+</tr>
+<tr class="odd">
+<td>Developer (single architect, v1)</td>
+<td>“Can I extend without breaking?”</td>
+<td>Canonical-first (§P.3 AP-01), locked primitive surface (§P.3 AP-10)</td>
+</tr>
+<tr class="even">
+<td>LLM cost owner</td>
+<td>“Will this margin-out at SMB pricing?”</td>
+<td>Cache strategy (§D.5), rule-driven prescription tailoring (§C2)</td>
+</tr>
+<tr class="odd">
+<td>Compliance / data owner</td>
+<td>“Where does tenant data live and for how long?”</td>
+<td>Data sovereignty (§C1.5), provenance (§P.3 AP-07)</td>
+</tr>
+</tbody>
+</table>
+<h2 id="a.4-target-capability-assessment">A.4 Target Capability Assessment</h2>
+<table>
+<colgroup>
+<col style="width: 30%" />
+<col style="width: 23%" />
+<col style="width: 33%" />
+<col style="width: 12%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Capability</th>
+<th>Current</th>
+<th>Target (v1)</th>
+<th>Gap</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Multi-SOR ingest (canonical)</td>
+<td>Email, POS, Finance partial</td>
+<td>Email, POS, Finance, CRM, Payments full</td>
+<td>CRM + Payments connectors</td>
+</tr>
+<tr class="even">
+<td>Auto-refresh OAuth</td>
+<td>Done (Gmail/Outlook)</td>
+<td>Extend to future OAuth SORs</td>
+<td>Pattern reusable, low effort</td>
+</tr>
+<tr class="odd">
+<td>Live query bypass</td>
+<td><code>live_inbox</code> shipped</td>
+<td>Parallel <code>live_*</code> per SOR where feasible</td>
+<td>Incremental</td>
+</tr>
+<tr class="even">
+<td>Primitives</td>
+<td>None</td>
+<td>Six primitives, full-stack</td>
+<td>Major</td>
+</tr>
+<tr class="odd">
+<td>Rule engine</td>
+<td>None</td>
+<td>40–60 rules across canonical entities</td>
+<td>Major</td>
+</tr>
+<tr class="even">
+<td>Visualisation</td>
+<td>None</td>
+<td>Six chart types, custom renderer</td>
+<td>Major</td>
+</tr>
+<tr class="odd">
+<td>Auto-dashboard</td>
+<td>None</td>
+<td>Synthesised per-SOR on connect</td>
+<td>Major</td>
+</tr>
+<tr class="even">
+<td>Self-service drill / pin</td>
+<td>None</td>
+<td>Full</td>
+<td>Major</td>
+</tr>
+</tbody>
+</table>
+<h2 id="a.5-success-metrics">A.5 Success Metrics</h2>
+<table>
+<thead>
+<tr class="header">
+<th>Metric</th>
+<th>Target</th>
+<th>Measurement</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Time from SOR connect → first useful card</td>
+<td>&lt; 60 seconds</td>
+<td>Product telemetry</td>
+</tr>
+<tr class="even">
+<td>p95 single-card latency (indexed)</td>
+<td>&lt; 2s</td>
+<td>Runtime telemetry</td>
+</tr>
+<tr class="odd">
+<td>p95 single-card latency (live)</td>
+<td>&lt; 5s</td>
+<td>Runtime telemetry</td>
+</tr>
+<tr class="even">
+<td>Prescription dismiss-rate (rolling 14d)</td>
+<td>&lt; 30%</td>
+<td>UI telemetry</td>
+</tr>
+<tr class="odd">
+<td>Card visual-regression failures (CI)</td>
+<td>0 pre-merge</td>
+<td>CI</td>
+</tr>
+<tr class="even">
+<td>LLM cost per active tenant-day</td>
+<td>&lt; $0.05</td>
+<td>Billing</td>
+</tr>
+<tr class="odd">
+<td>Coverage telemetry: live → indexed fallback success</td>
+<td>&gt; 95%</td>
+<td>Runtime</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h1 id="phase-b-business-architecture">Phase B — Business Architecture</h1>
+<h2 id="b.1-business-capability-map">B.1 Business Capability Map</h2>
+<pre><code>Contra Analytical Platform
+├── Connect &amp; Sustain
+│   ├── Connect SOR (OAuth / credentials)
+│   ├── Add additional inbox / account
+│   ├── Maintain OAuth health (auto-refresh, reconnect)
+│   └── Disconnect &amp; retain history
+├── Observe
+│   ├── Unified inbox (cross-SOR email)
+│   ├── Live query (pre-index)
+│   └── Indexed query (post-sync)
+├── Analyse
+│   ├── Trend / rank / distribution
+│   ├── Anomaly / funnel / cohort
+│   └── Cross-SOR composition
+├── Prescribe
+│   ├── Rule-driven recommendation
+│   └── LLM wording tailoring
+├── Present
+│   ├── Auto-dashboard
+│   ├── Ad-hoc chat
+│   └── Drill / pin / export
+└── Govern
+    ├── Tenant isolation
+    ├── Provenance &amp; audit
+    └── Architecture change management</code></pre>
+<h2 id="b.2-value-streams">B.2 Value Streams</h2>
+<p><strong>Value Stream 1: “From connection to first insight”</strong></p>
+<table>
+<colgroup>
+<col style="width: 18%" />
+<col style="width: 18%" />
+<col style="width: 26%" />
+<col style="width: 36%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Stage</th>
+<th>Actor</th>
+<th>Artifact</th>
+<th>Success gate</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>1. Connect SOR</td>
+<td>Tenant operator</td>
+<td>OAuth token / credential row</td>
+<td>Integration marked <code>isConnected</code></td>
+</tr>
+<tr class="even">
+<td>2. Live fetch</td>
+<td>Agent</td>
+<td><code>live_*</code> tool result</td>
+<td>Data returned within provider SLO</td>
+</tr>
+<tr class="odd">
+<td>3. Emit first card</td>
+<td>Agent + Card Layer</td>
+<td>Card object</td>
+<td>Card validates, renders, carries provenance</td>
+</tr>
+<tr class="even">
+<td>4. Surface prescription</td>
+<td>Rule Engine + Tailorer</td>
+<td><code>Prescription[]</code> on Card</td>
+<td>≥ 1 prescription produced where rules exist</td>
+</tr>
+<tr class="odd">
+<td>5. User acts or dismisses</td>
+<td>Tenant operator</td>
+<td>Telemetry event</td>
+<td>Event attributed to ruleId + cardId</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Value Stream 2: “From ad-hoc question to pinned dashboard”</strong></p>
+<table>
+<colgroup>
+<col style="width: 18%" />
+<col style="width: 18%" />
+<col style="width: 26%" />
+<col style="width: 36%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Stage</th>
+<th>Actor</th>
+<th>Artifact</th>
+<th>Success gate</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>1. Ask question in chat</td>
+<td>Operator</td>
+<td>Utterance</td>
+<td>Agent resolves to primitive set</td>
+</tr>
+<tr class="even">
+<td>2. Primitive dispatch</td>
+<td>Agent</td>
+<td>Tool call</td>
+<td>Valid input against tenant’s metric enum</td>
+</tr>
+<tr class="odd">
+<td>3. Card emitted in chat</td>
+<td>Agent</td>
+<td>Card (inline)</td>
+<td>Card renders; narrative+soWhat+prescriptions present</td>
+</tr>
+<tr class="even">
+<td>4. Pin</td>
+<td>Operator</td>
+<td>DashboardCard row</td>
+<td>Persisted with params</td>
+</tr>
+<tr class="odd">
+<td>5. Scheduled refresh</td>
+<td>Platform</td>
+<td>Updated Card</td>
+<td>Card version preserved; cache invalidation correct</td>
+</tr>
+</tbody>
+</table>
+<h2 id="b.3-business-services">B.3 Business Services</h2>
+<table>
+<thead>
+<tr class="header">
+<th>Service</th>
+<th>Description</th>
+<th>SLO</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>connect.oauth</code></td>
+<td>Begin / complete OAuth for a provider</td>
+<td>UI redirect &lt; 500ms</td>
+</tr>
+<tr class="even">
+<td><code>connect.reconnect</code></td>
+<td>Reauth an existing account</td>
+<td>UI redirect &lt; 500ms</td>
+</tr>
+<tr class="odd">
+<td><code>observe.inbox</code></td>
+<td>Unified live email across inboxes</td>
+<td>p95 &lt; 5s</td>
+</tr>
+<tr class="even">
+<td><code>analyse.primitive</code></td>
+<td>Run one of six primitives</td>
+<td>p95 &lt; 2s (indexed)</td>
+</tr>
+<tr class="odd">
+<td><code>prescribe.rules</code></td>
+<td>Produce grounded prescriptions</td>
+<td>+≤ 1.5s over card latency</td>
+</tr>
+<tr class="even">
+<td><code>present.card</code></td>
+<td>Render card in UI</td>
+<td>TTFB &lt; 100ms after response</td>
+</tr>
+</tbody>
+</table>
+<h2 id="b.4-organisational-roles-v1-single-architect-v2-scaling">B.4 Organisational Roles (v1 single-architect, v2+ scaling)</h2>
+<table>
+<thead>
+<tr class="header">
+<th>Role</th>
+<th>v1 holder</th>
+<th>v2 split</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Chief Architect</td>
+<td>Travis</td>
+<td>Chief Architect + Data Architect</td>
+</tr>
+<tr class="even">
+<td>Developer</td>
+<td>Travis</td>
+<td>Backend + Frontend + Agents</td>
+</tr>
+<tr class="odd">
+<td>Data Owner (tenant-side)</td>
+<td>Tenant primary user</td>
+<td>Tenant admin role</td>
+</tr>
+<tr class="even">
+<td>Compliance Owner</td>
+<td>Travis</td>
+<td>Compliance / Legal</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h1 id="phase-c1-data-architecture">Phase C1 — Data Architecture</h1>
+<h2 id="c1.1-information-model-canonical-entities">C1.1 Information Model — Canonical Entities</h2>
+<p>Existing: <code>Email</code>, <code>Order</code>, <code>LineItem</code>, <code>Transaction</code>, <code>Account</code>, <code>Contact</code>, <code>Deal</code>, <code>Payment</code>, <code>Customer</code>.</p>
+<p>Extension (added for analytics):</p>
+<ul>
+<li><code>Metric</code> catalog — typed metric definitions per entity (§C1.2).</li>
+<li><code>TimePoint</code>, <code>CohortGrid</code>, <code>Bin</code> — projection outputs (§C1.3).</li>
+<li><code>Card</code> — output contract (§C2.3).</li>
+<li><code>Rule</code>, <code>Prescription</code> — rule engine artifacts (§C2.4).</li>
+</ul>
+<h2 id="c1.2-metric-layer">C1.2 Metric Layer</h2>
+<p>Every canonical entity carries a <strong>metric catalog</strong>. Metrics are the noun vocabulary that primitives accept.</p>
+<div class="sourceCode" id="cb2"><pre class="sourceCode ts"><code class="sourceCode typescript"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a>interface Metric<span class="op">&lt;</span>E<span class="op">&gt;</span> {</span>
+<span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a>  id<span class="op">:</span>         <span class="dt">string</span><span class="op">;</span>                      <span class="co">// &quot;email.volume&quot;</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>  entity<span class="op">:</span>     <span class="kw">keyof</span> CanonicalEntities<span class="op">;</span>     <span class="co">// &quot;email&quot;</span></span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>  label<span class="op">:</span>      <span class="dt">string</span><span class="op">;</span></span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a>  unit<span class="op">:</span>       <span class="st">&#39;count&#39;</span> <span class="op">|</span> <span class="st">&#39;currency&#39;</span> <span class="op">|</span> <span class="st">&#39;percent&#39;</span> <span class="op">|</span> <span class="st">&#39;duration&#39;</span> <span class="op">|</span> <span class="st">&#39;rate&#39;</span><span class="op">;</span></span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a>  aggregate<span class="op">:</span>  (rows<span class="op">:</span> E[]) <span class="kw">=&gt;</span> <span class="dt">number</span><span class="op">;</span></span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a>  filter<span class="op">?:</span>    (row<span class="op">:</span> E) <span class="kw">=&gt;</span> <span class="dt">boolean</span><span class="op">;</span></span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a>  graphCypher<span class="op">?:</span> (ctx<span class="op">:</span> TenantCtx) <span class="kw">=&gt;</span> <span class="dt">string</span><span class="op">;</span></span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a>  requiresEmbedding<span class="op">?:</span> <span class="dt">boolean</span><span class="op">;</span></span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a>}</span></code></pre></div>
+<p>Seed catalogs (v1):</p>
+<ul>
+<li><strong>Email</strong> — volume, unread_rate, response_time_p50, thread_depth, reply_rate, senders_distinct, complaint_share.</li>
+<li><strong>Order</strong> — revenue, ticket_avg, velocity, refund_rate, top_mix_share.</li>
+<li><strong>Transaction</strong> — cash_flow, expense_ratio, ar_days, ap_days.</li>
+<li><strong>Deal</strong> — pipeline_value, win_rate, stage_velocity, slip_rate.</li>
+<li><strong>Payment</strong> — mrr, churn_proxy, refund_rate, chargeback_rate.</li>
+</ul>
+<h2 id="c1.3-projection-layer">C1.3 Projection Layer</h2>
+<p>Every canonical entity implements three projection APIs:</p>
+<div class="sourceCode" id="cb3"><pre class="sourceCode ts"><code class="sourceCode typescript"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>interface Projections<span class="op">&lt;</span>E<span class="op">&gt;</span> {</span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>  <span class="fu">timeSeries</span>(tenant<span class="op">,</span> metricId<span class="op">,</span> granularity<span class="op">,</span> window)<span class="op">:</span> <span class="bu">Promise</span><span class="op">&lt;</span>TimePoint[]<span class="op">&gt;;</span></span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>  <span class="fu">cohort</span>(tenant<span class="op">,</span> startingEvent<span class="op">,</span> retainedMetric<span class="op">,</span> buckets)<span class="op">:</span> <span class="bu">Promise</span><span class="op">&lt;</span>CohortGrid<span class="op">&gt;;</span></span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>  <span class="fu">distribution</span>(tenant<span class="op">,</span> metricId<span class="op">,</span> binStrategy)<span class="op">:</span> <span class="bu">Promise</span><span class="op">&lt;</span>Bin[]<span class="op">&gt;;</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>  <span class="fu">join</span>(tenant<span class="op">,</span> target<span class="op">:</span> <span class="kw">keyof</span> CanonicalEntities<span class="op">,</span> path<span class="op">:</span> JoinPath)<span class="op">:</span> <span class="bu">Promise</span><span class="op">&lt;</span>Row[]<span class="op">&gt;;</span></span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>}</span></code></pre></div>
+<p>Projection impls choose storage (Mongo aggregate vs FalkorDB traversal vs embedding filter). Primitives never know the store.</p>
+<h2 id="c1.4-master-data">C1.4 Master Data</h2>
+<table>
+<colgroup>
+<col style="width: 35%" />
+<col style="width: 22%" />
+<col style="width: 15%" />
+<col style="width: 26%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Master dataset</th>
+<th>Location</th>
+<th>Scope</th>
+<th>Managed by</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Tenants (Persons)</td>
+<td><code>contra_system.persons</code></td>
+<td>Global</td>
+<td>OAuth callback + onboarding</td>
+</tr>
+<tr class="even">
+<td>Email Account Registry</td>
+<td><code>contra_system.email_account_registry</code></td>
+<td>Global (uniqueness guard)</td>
+<td>Email-account lifecycle</td>
+</tr>
+<tr class="odd">
+<td>Connected Integrations</td>
+<td><code>contra_&lt;tenant&gt;.connected_integrations</code></td>
+<td>Per-tenant</td>
+<td>Registry module</td>
+</tr>
+<tr class="even">
+<td>OAuth Tokens</td>
+<td><code>contra_&lt;tenant&gt;.oauth_tokens</code></td>
+<td>Per-tenant (encrypted)</td>
+<td>Auth module</td>
+</tr>
+<tr class="odd">
+<td>Canonical entities</td>
+<td><code>contra_&lt;tenant&gt;.&lt;collection&gt;</code></td>
+<td>Per-tenant</td>
+<td>Connector sync</td>
+</tr>
+<tr class="even">
+<td>Embeddings</td>
+<td><code>contra_&lt;tenant&gt;.&lt;collection&gt;.embedding</code> + FalkorDB vector index</td>
+<td>Per-tenant</td>
+<td>Ingest writer</td>
+</tr>
+</tbody>
+</table>
+<h2 id="c1.5-data-sovereignty-retention">C1.5 Data Sovereignty &amp; Retention</h2>
+<ul>
+<li><strong>At-rest encryption</strong>: OAuth tokens encrypted AES-256-GCM (keyed by server env var).</li>
+<li><strong>Tenant isolation</strong>: DB-level (one Mongo DB per tenant, one FalkorDB graph per tenant).</li>
+<li><strong>Retention</strong>: emails retained indefinitely by default even after inbox disconnect (AP-07 — audit trail). Tenant-initiated purge = explicit delete action, v2.</li>
+<li><strong>Locality</strong>: current infra single-region. v2 multi-region requires Phase H review.</li>
+<li><strong>Encrypted transit</strong>: all SOR APIs + LLM APIs via HTTPS. Internal hop from app → Mongo / FalkorDB TLS-secured in production.</li>
+</ul>
+<h2 id="c1.6-data-lineage">C1.6 Data Lineage</h2>
+<p>Every Card carries <code>provenance.sources: string[]</code> (which integrations contributed), <code>provenance.timeWindow</code>, <code>provenance.rowCount</code>. This provides end-to-end lineage at the output grain. Row-level lineage is out of v1 scope — targeted for v2 if regulatory requirements demand it.</p>
+<hr />
+<h1 id="phase-c2-application-architecture">Phase C2 — Application Architecture</h1>
+<h2 id="c2.1-application-layers">C2.1 Application Layers</h2>
+<p>Strict stack; each layer only calls the one below:</p>
+<pre><code>UI Layer              dashboard │ chat │ drill │ export │ pin
+Agent Layer           tool dispatch → primitive invocation
+Card Layer            Card contract (only artifact across agent↔UI)
+Rule Engine           Card → matched rules → prescription tailoring
+Primitive Layer       six primitives, typed, composable
+Projection Layer      time-series / cohort / distribution / join
+Metric Layer          declared metrics per canonical entity
+Canonical Layer       existing src/core/canonical/*
+Storage               MongoDB / FalkorDB / embeddings</code></pre>
+<h2 id="c2.2-primitive-layer-locked-at-six">C2.2 Primitive Layer — Locked at Six</h2>
+<table>
+<colgroup>
+<col style="width: 20%" />
+<col style="width: 37%" />
+<col style="width: 24%" />
+<col style="width: 18%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Primitive</th>
+<th>Canonical question</th>
+<th>Storage mix</th>
+<th>Coverage</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>trend</code></td>
+<td>How is X changing over time?</td>
+<td>Mongo aggregate</td>
+<td>live-ok</td>
+</tr>
+<tr class="even">
+<td><code>rank</code></td>
+<td>Which entities are top/bottom by X?</td>
+<td>Mongo aggregate</td>
+<td>live-ok</td>
+</tr>
+<tr class="odd">
+<td><code>distribution</code></td>
+<td>How is X spread across the population?</td>
+<td>Mongo aggregate</td>
+<td>indexed-required</td>
+</tr>
+<tr class="even">
+<td><code>anomaly</code></td>
+<td>What is unusual vs baseline?</td>
+<td>Mongo + stats</td>
+<td>indexed-required</td>
+</tr>
+<tr class="odd">
+<td><code>funnel</code></td>
+<td>Where do entities drop off?</td>
+<td>Graph traversal</td>
+<td>indexed-required</td>
+</tr>
+<tr class="even">
+<td><code>cohort</code></td>
+<td>How does retention / behaviour evolve?</td>
+<td>Graph + time join</td>
+<td>indexed-required</td>
+</tr>
+</tbody>
+</table>
+<p>Uniform interface:</p>
+<div class="sourceCode" id="cb5"><pre class="sourceCode ts"><code class="sourceCode typescript"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a>interface Primitive<span class="op">&lt;</span>I<span class="op">,</span> O extends Card<span class="op">&gt;</span> {</span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a>  id<span class="op">:</span> <span class="dt">string</span><span class="op">;</span></span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a>  <span class="fu">run</span>(tenantId<span class="op">:</span> <span class="dt">string</span><span class="op">,</span> input<span class="op">:</span> I<span class="op">,</span> ctx<span class="op">:</span> PrimitiveCtx)<span class="op">:</span> <span class="bu">Promise</span><span class="op">&lt;</span>O<span class="op">&gt;;</span></span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>  rules<span class="op">:</span> RuleBinding[]<span class="op">;</span></span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a>  costHint<span class="op">:</span> <span class="st">&#39;cheap&#39;</span> <span class="op">|</span> <span class="st">&#39;moderate&#39;</span> <span class="op">|</span> <span class="st">&#39;expensive&#39;</span><span class="op">;</span></span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a>  coverageRequirement<span class="op">:</span> CoverageSpec<span class="op">;</span></span>
+<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a>  fixtures<span class="op">:</span> FixtureSet<span class="op">;</span></span>
+<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a>}</span></code></pre></div>
+<h2 id="c2.3-card-contract">C2.3 Card Contract</h2>
+<div class="sourceCode" id="cb6"><pre class="sourceCode ts"><code class="sourceCode typescript"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a>interface Card {</span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>  id<span class="op">:</span>        <span class="dt">string</span><span class="op">;</span></span>
+<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a>  version<span class="op">:</span>   <span class="dv">1</span><span class="op">;</span></span>
+<span id="cb6-4"><a href="#cb6-4" aria-hidden="true" tabindex="-1"></a>  kind<span class="op">:</span>      <span class="st">&#39;trend&#39;</span> <span class="op">|</span> <span class="st">&#39;rank&#39;</span> <span class="op">|</span> <span class="st">&#39;distribution&#39;</span> <span class="op">|</span> <span class="st">&#39;anomaly&#39;</span> <span class="op">|</span> <span class="st">&#39;funnel&#39;</span> <span class="op">|</span> <span class="st">&#39;cohort&#39;</span></span>
+<span id="cb6-5"><a href="#cb6-5" aria-hidden="true" tabindex="-1"></a>           <span class="op">|</span> <span class="st">&#39;tile&#39;</span> <span class="op">|</span> <span class="st">&#39;composite&#39;</span> <span class="op">|</span> <span class="st">&#39;error&#39;</span><span class="op">;</span></span>
+<span id="cb6-6"><a href="#cb6-6" aria-hidden="true" tabindex="-1"></a>  title<span class="op">:</span>     <span class="dt">string</span><span class="op">;</span></span>
+<span id="cb6-7"><a href="#cb6-7" aria-hidden="true" tabindex="-1"></a>  narrative<span class="op">:</span> { headline<span class="op">:</span> <span class="dt">string</span><span class="op">;</span> body<span class="op">:</span> <span class="dt">string</span><span class="op">;</span> soWhat<span class="op">:</span> <span class="dt">string</span> }<span class="op">;</span></span>
+<span id="cb6-8"><a href="#cb6-8" aria-hidden="true" tabindex="-1"></a>  prescriptions<span class="op">:</span> Prescription[]<span class="op">;</span></span>
+<span id="cb6-9"><a href="#cb6-9" aria-hidden="true" tabindex="-1"></a>  vis<span class="op">:</span> { spec<span class="op">:</span> VisSpec<span class="op">;</span> data<span class="op">:</span> <span class="dt">unknown</span>[] }<span class="op">;</span></span>
+<span id="cb6-10"><a href="#cb6-10" aria-hidden="true" tabindex="-1"></a>  provenance<span class="op">:</span> {</span>
+<span id="cb6-11"><a href="#cb6-11" aria-hidden="true" tabindex="-1"></a>    sources<span class="op">:</span> <span class="dt">string</span>[]<span class="op">;</span></span>
+<span id="cb6-12"><a href="#cb6-12" aria-hidden="true" tabindex="-1"></a>    timeWindow<span class="op">:</span> { start<span class="op">:</span> <span class="dt">string</span><span class="op">;</span> end<span class="op">:</span> <span class="dt">string</span> }<span class="op">;</span></span>
+<span id="cb6-13"><a href="#cb6-13" aria-hidden="true" tabindex="-1"></a>    coverage<span class="op">:</span> <span class="dt">number</span><span class="op">;</span></span>
+<span id="cb6-14"><a href="#cb6-14" aria-hidden="true" tabindex="-1"></a>    rowCount<span class="op">:</span> <span class="dt">number</span><span class="op">;</span></span>
+<span id="cb6-15"><a href="#cb6-15" aria-hidden="true" tabindex="-1"></a>    primitive<span class="op">:</span> <span class="dt">string</span><span class="op">;</span></span>
+<span id="cb6-16"><a href="#cb6-16" aria-hidden="true" tabindex="-1"></a>    params<span class="op">:</span> <span class="bu">Record</span><span class="op">&lt;</span><span class="dt">string</span><span class="op">,</span> <span class="dt">unknown</span><span class="op">&gt;;</span></span>
+<span id="cb6-17"><a href="#cb6-17" aria-hidden="true" tabindex="-1"></a>    generatedAt<span class="op">:</span> <span class="dt">string</span><span class="op">;</span></span>
+<span id="cb6-18"><a href="#cb6-18" aria-hidden="true" tabindex="-1"></a>  }<span class="op">;</span></span>
+<span id="cb6-19"><a href="#cb6-19" aria-hidden="true" tabindex="-1"></a>  drillDown<span class="op">?:</span> { primitive<span class="op">:</span> <span class="dt">string</span><span class="op">;</span> params<span class="op">:</span> <span class="bu">Record</span><span class="op">&lt;</span><span class="dt">string</span><span class="op">,</span> <span class="dt">unknown</span><span class="op">&gt;</span> }<span class="op">;</span></span>
+<span id="cb6-20"><a href="#cb6-20" aria-hidden="true" tabindex="-1"></a>  compose<span class="op">?:</span>   { children<span class="op">:</span> Card[] }<span class="op">;</span></span>
+<span id="cb6-21"><a href="#cb6-21" aria-hidden="true" tabindex="-1"></a>  error<span class="op">?:</span>     { code<span class="op">:</span> <span class="dt">string</span><span class="op">;</span> message<span class="op">:</span> <span class="dt">string</span><span class="op">;</span> recoverable<span class="op">:</span> <span class="dt">boolean</span> }<span class="op">;</span></span>
+<span id="cb6-22"><a href="#cb6-22" aria-hidden="true" tabindex="-1"></a>}</span></code></pre></div>
+<h2 id="c2.4-rule-engine">C2.4 Rule Engine</h2>
+<pre><code>Card → ruleMatcher → [Rule[]] → tailorer (single LLM call) → Prescription[]</code></pre>
+<p>Rule shape (declarative, reviewed per-PR):</p>
+<div class="sourceCode" id="cb8"><pre class="sourceCode ts"><code class="sourceCode typescript"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a>interface Rule<span class="op">&lt;</span>C extends Card<span class="op">&gt;</span> {</span>
+<span id="cb8-2"><a href="#cb8-2" aria-hidden="true" tabindex="-1"></a>  id<span class="op">:</span>        <span class="dt">string</span><span class="op">;</span></span>
+<span id="cb8-3"><a href="#cb8-3" aria-hidden="true" tabindex="-1"></a>  entity<span class="op">:</span>    <span class="kw">keyof</span> CanonicalEntities<span class="op">;</span></span>
+<span id="cb8-4"><a href="#cb8-4" aria-hidden="true" tabindex="-1"></a>  appliesTo<span class="op">:</span> Primitive[<span class="st">&#39;id&#39;</span>][]<span class="op">;</span></span>
+<span id="cb8-5"><a href="#cb8-5" aria-hidden="true" tabindex="-1"></a>  condition<span class="op">:</span> (card<span class="op">:</span> C<span class="op">,</span> ctx<span class="op">:</span> RuleCtx) <span class="kw">=&gt;</span> <span class="dt">boolean</span><span class="op">;</span></span>
+<span id="cb8-6"><a href="#cb8-6" aria-hidden="true" tabindex="-1"></a>  produce<span class="op">:</span>   (card<span class="op">:</span> C<span class="op">,</span> ctx<span class="op">:</span> RuleCtx) <span class="kw">=&gt;</span> PrescriptionDraft<span class="op">;</span></span>
+<span id="cb8-7"><a href="#cb8-7" aria-hidden="true" tabindex="-1"></a>  severity<span class="op">:</span>  <span class="st">&#39;info&#39;</span> <span class="op">|</span> <span class="st">&#39;watch&#39;</span> <span class="op">|</span> <span class="st">&#39;act&#39;</span><span class="op">;</span></span>
+<span id="cb8-8"><a href="#cb8-8" aria-hidden="true" tabindex="-1"></a>}</span></code></pre></div>
+<p>Rules live next to their canonical entity (<code>src/analytics/rules/email.ts</code> etc.). Tailorer is a single constrained LLM call that adapts wording; result cached by <code>(ruleId, cardHash, tenantHash)</code>.</p>
+<h2 id="c2.5-visualisation-stack">C2.5 Visualisation Stack</h2>
+<p>Custom constrained JSON spec. Six chart types.</p>
+<table>
+<thead>
+<tr class="header">
+<th>Type</th>
+<th>Primitives</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>line</code></td>
+<td>trend</td>
+</tr>
+<tr class="even">
+<td><code>bar</code></td>
+<td>rank, distribution (quantitative)</td>
+</tr>
+<tr class="odd">
+<td><code>donut</code></td>
+<td>distribution (categorical)</td>
+</tr>
+<tr class="even">
+<td><code>tile</code></td>
+<td>headline KPIs on any primitive</td>
+</tr>
+<tr class="odd">
+<td><code>heatmap</code></td>
+<td>cohort</td>
+</tr>
+<tr class="even">
+<td><code>funnel</code></td>
+<td>funnel</td>
+</tr>
+</tbody>
+</table>
+<p>Renderer <code>renderCard(card, el)</code>: single entry point. House typography, colour scale, animation baked into the renderer. Agent cannot override.</p>
+<h2 id="c2.6-agent-integration">C2.6 Agent Integration</h2>
+<ul>
+<li><strong>Tools</strong>: one per primitive + a <code>compose</code> tool for multi-card outputs.</li>
+<li><strong>Tool schemas</strong> enforce per-tenant metric enums: agent never sees metrics from unconnected SORs.</li>
+<li><strong>System prompt</strong> declares: output is always Cards; coverage &lt; 0.5 triggers caveat; composition only when inherently multi-shape.</li>
+<li><strong>Drill-down</strong>: UI sends <code>{ drillDown.primitive, zoomedParams }</code> back to agent; agent re-runs primitive at narrower scope.</li>
+</ul>
+<h2 id="c2.7-ui-surfaces">C2.7 UI Surfaces</h2>
+<table>
+<colgroup>
+<col style="width: 23%" />
+<col style="width: 25%" />
+<col style="width: 28%" />
+<col style="width: 23%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Surface</th>
+<th>Audience</th>
+<th>Rendering</th>
+<th>Refresh</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Auto-dashboard</td>
+<td>Tenant operator</td>
+<td>Card list, drag-reorder</td>
+<td>Scheduled per pinned card’s <code>costHint</code></td>
+</tr>
+<tr class="even">
+<td>Ad-hoc chat</td>
+<td>Tenant operator</td>
+<td>Inline cards</td>
+<td>On demand</td>
+</tr>
+<tr class="odd">
+<td>Drill / modal</td>
+<td>Tenant operator</td>
+<td>Single card in modal</td>
+<td>On demand</td>
+</tr>
+<tr class="even">
+<td>Export</td>
+<td>Tenant operator</td>
+<td>JSON / CSV / PNG</td>
+<td>On demand</td>
+</tr>
+<tr class="odd">
+<td>Admin integrations modal</td>
+<td>Tenant admin</td>
+<td>Existing per-inbox UI</td>
+<td>On demand</td>
+</tr>
+</tbody>
+</table>
+<h2 id="c2.8-interfaces-apis">C2.8 Interfaces &amp; APIs</h2>
+<table>
+<thead>
+<tr class="header">
+<th>Endpoint</th>
+<th>Purpose</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>GET /api/accounts</code></td>
+<td>List connected inboxes</td>
+</tr>
+<tr class="even">
+<td><code>POST /api/accounts/:id/reconnect</code></td>
+<td>Begin reauth</td>
+</tr>
+<tr class="odd">
+<td><code>POST /api/accounts/:id/resync</code></td>
+<td>Queue fresh sync</td>
+</tr>
+<tr class="even">
+<td><code>DELETE /api/accounts/:id</code></td>
+<td>Disconnect (retain history)</td>
+</tr>
+<tr class="odd">
+<td><code>POST /api/chat</code></td>
+<td>SSE stream; agent emits Cards</td>
+</tr>
+<tr class="even">
+<td><code>POST /api/cards/:id/pin</code></td>
+<td>Persist to dashboard</td>
+</tr>
+<tr class="odd">
+<td><code>GET /api/dashboard</code></td>
+<td>List pinned cards</td>
+</tr>
+<tr class="even">
+<td><code>POST /api/dashboard/reorder</code></td>
+<td>Reorder pinned cards</td>
+</tr>
+<tr class="odd">
+<td><code>POST /api/cards/:id/drill</code></td>
+<td>Re-run primitive at narrower scope</td>
+</tr>
+<tr class="even">
+<td><code>GET /api/cards/:id/export?fmt=json|csv|png</code></td>
+<td>Export</td>
+</tr>
+</tbody>
+</table>
+<h2 id="c2.9-cross-sor-compositions">C2.9 Cross-SOR Compositions</h2>
+<p>Named orchestrations in <code>src/analytics/compositions/*.ts</code>. Compose primitives via declared joins. No new primitive surface.</p>
+<ul>
+<li><code>contact_360(address)</code> — email volume trend + CRM stage rank + payment history trend.</li>
+<li><code>customer_revenue_engagement</code> — Order × Email by Contact; distribution on revenue/engagement quadrants.</li>
+<li><code>supplier_risk</code> — Invoice × Email × POS anomalies by vendor.</li>
+</ul>
+<hr />
+<h1 id="phase-d-technology-architecture">Phase D — Technology Architecture</h1>
+<h2 id="d.1-runtime-stack">D.1 Runtime Stack</h2>
+<table>
+<colgroup>
+<col style="width: 24%" />
+<col style="width: 37%" />
+<col style="width: 37%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Layer</th>
+<th>Technology</th>
+<th>Rationale</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Language</td>
+<td>TypeScript (Node 20+)</td>
+<td>Existing codebase; type safety across primitive contracts</td>
+</tr>
+<tr class="even">
+<td>Web framework</td>
+<td>Express</td>
+<td>Existing; simple middleware model</td>
+</tr>
+<tr class="odd">
+<td>Session</td>
+<td>express-session + connect-mongo</td>
+<td>Server-side sessions; required for OAuth nonces</td>
+</tr>
+<tr class="even">
+<td>Primary store</td>
+<td>MongoDB (per-tenant DB)</td>
+<td>Existing; flexible schema for canonical entities</td>
+</tr>
+<tr class="odd">
+<td>Graph store</td>
+<td>FalkorDB (per-tenant graph)</td>
+<td>Existing; supports graph + vector index</td>
+</tr>
+<tr class="even">
+<td>Embeddings</td>
+<td>Via OpenAI-compatible endpoint (configurable)</td>
+<td>Decoupled provider</td>
+</tr>
+<tr class="odd">
+<td>LLM</td>
+<td>Anthropic Claude (Sonnet/Opus)</td>
+<td>Existing</td>
+</tr>
+<tr class="even">
+<td>Rendering</td>
+<td>Client-side TypeScript + D3 + Canvas</td>
+<td>Visual control; bundle size</td>
+</tr>
+<tr class="odd">
+<td>Build</td>
+<td>tsx (dev), tsc (prod)</td>
+<td>Existing</td>
+</tr>
+</tbody>
+</table>
+<h2 id="d.2-data-store-topology">D.2 Data Store Topology</h2>
+<pre><code>┌──────────────────────┐       ┌──────────────────────┐
+│  contra_system       │       │  contra_&lt;tenantId&gt;   │  (per-tenant)
+│  persons             │       │  email_accounts      │
+│  email_account_reg.  │       │  oauth_tokens        │
+│  sessions            │       │  connected_integr.   │
+└──────────────────────┘       │  agent_configs       │
+                                │  emails              │
+                                │  orders, …           │
+                                │  dashboard_cards     │  (new)
+                                │  card_cache          │  (new)
+                                └──────────────────────┘
+
+FalkorDB per-tenant graph:
+  (EmailAccount)-[:RECEIVED]-&gt;(Email)-[:FROM]-&gt;(Contact)
+  (Email) has embedding vector index
+  (analogous for Order, Deal, Payment as canonical entities land)</code></pre>
+<h2 id="d.3-external-integrations">D.3 External Integrations</h2>
+<table>
+<colgroup>
+<col style="width: 29%" />
+<col style="width: 26%" />
+<col style="width: 44%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Provider</th>
+<th>Purpose</th>
+<th>Scopes / auth</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Google (Gmail)</td>
+<td>Email ingest + send</td>
+<td><code>gmail.readonly</code>, <code>gmail.send</code>, <code>offline_access</code></td>
+</tr>
+<tr class="even">
+<td>Microsoft (Graph)</td>
+<td>Outlook ingest + send</td>
+<td><code>Mail.Read</code>, <code>Mail.Send</code>, <code>offline_access</code></td>
+</tr>
+<tr class="odd">
+<td>Toast</td>
+<td>POS orders + menu</td>
+<td>API key</td>
+</tr>
+<tr class="even">
+<td>Restaurant365</td>
+<td>Finance</td>
+<td>Username/password</td>
+</tr>
+<tr class="odd">
+<td>Stripe / QuickBooks / HubSpot / Salesforce / Snowflake</td>
+<td>(Future)</td>
+<td>OAuth / API key</td>
+</tr>
+<tr class="even">
+<td>Anthropic</td>
+<td>LLM inference</td>
+<td>API key</td>
+</tr>
+<tr class="odd">
+<td>Embedding provider</td>
+<td>Vectors</td>
+<td>API key</td>
+</tr>
+</tbody>
+</table>
+<h2 id="d.4-deployment-topology-current-target">D.4 Deployment Topology (current + target)</h2>
+<pre><code>v1 (current):           v2 target:
+┌──────────────┐        ┌──────────────┐
+│ Local Mac /  │        │ Cloud Run /  │
+│ dev laptop   │        │ Fly.io       │
+│ port 3200    │        │ multi-region │
+└──────────────┘        └──────────────┘
+       │                        │
+       ▼                        ▼
+ MongoDB + FalkorDB       Managed Mongo +
+ local / docker           FalkorDB cluster</code></pre>
+<h2 id="d.5-cache-performance">D.5 Cache &amp; Performance</h2>
+<table>
+<colgroup>
+<col style="width: 22%" />
+<col style="width: 16%" />
+<col style="width: 61%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Cache</th>
+<th>Key</th>
+<th>TTL / Invalidation</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Card cache</td>
+<td>(tenantId, primitiveId, paramsHash, dataVersion)</td>
+<td>Invalidated on sync completion of touched entities; 60s for <code>live-ok</code></td>
+</tr>
+<tr class="even">
+<td>Prescription tailoring</td>
+<td>(ruleId, cardHash, tenantHash)</td>
+<td>24h</td>
+</tr>
+<tr class="odd">
+<td>Embedding query</td>
+<td>(tenantId, normalized query)</td>
+<td>15 min</td>
+</tr>
+<tr class="even">
+<td>Metric projection</td>
+<td>(tenantId, entity, metricId, window)</td>
+<td>Invalidated on sync completion</td>
+</tr>
+</tbody>
+</table>
+<p>Targets: ≥ 70% tailorer cache hit in steady state; ≥ 50% card cache hit on dashboard refresh cycles.</p>
+<h2 id="d.6-observability">D.6 Observability</h2>
+<table>
+<thead>
+<tr class="header">
+<th>Signal</th>
+<th>Source</th>
+<th>Destination</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Primitive latency</td>
+<td>Runtime timer</td>
+<td>Structured log + metric</td>
+</tr>
+<tr class="even">
+<td>Card dismiss-rate</td>
+<td>UI telemetry</td>
+<td>Metric per ruleId + primitiveId</td>
+</tr>
+<tr class="odd">
+<td>Tailorer cost</td>
+<td>LLM response metadata</td>
+<td>Cost ledger per tenant per day</td>
+</tr>
+<tr class="even">
+<td>Refresh failures</td>
+<td>Sync worker</td>
+<td>Error log + <code>needsReauth</code> flag</td>
+</tr>
+<tr class="odd">
+<td>Coverage ratio</td>
+<td>Primitive ctx</td>
+<td>Tagged on every Card produced</td>
+</tr>
+</tbody>
+</table>
+<p>v1: structured JSON logs + file sinks. v2: metrics exporter (Prometheus / OTLP) + dashboard.</p>
+<h2 id="d.7-security">D.7 Security</h2>
+<table>
+<colgroup>
+<col style="width: 45%" />
+<col style="width: 55%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Control</th>
+<th>Mechanism</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Tenant isolation</td>
+<td>DB-per-tenant; tenantId from server session only</td>
+</tr>
+<tr class="even">
+<td>At-rest secrets</td>
+<td>AES-256-GCM for OAuth tokens</td>
+</tr>
+<tr class="odd">
+<td>Session security</td>
+<td>Signed session cookies; secure + httpOnly in prod</td>
+</tr>
+<tr class="even">
+<td>CSRF on OAuth</td>
+<td>Server-side nonce in <code>pendingOAuth</code> (already implemented)</td>
+</tr>
+<tr class="odd">
+<td>Cross-tenant email takeover</td>
+<td>Global <code>email_account_registry</code> unique index (already implemented)</td>
+</tr>
+<tr class="even">
+<td>Rate limits (future)</td>
+<td>Per-tenant quota on primitive invocations</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h1 id="phase-e-opportunities-solutions">Phase E — Opportunities &amp; Solutions</h1>
+<h2 id="e.1-solution-building-blocks">E.1 Solution Building Blocks</h2>
+<p>Each SBB maps to one or more ABBs in Phase C2. Columns: <strong>Status</strong> (existing / new), <strong>Phase-F Work Package</strong> (WP-#).</p>
+<table>
+<colgroup>
+<col style="width: 13%" />
+<col style="width: 51%" />
+<col style="width: 21%" />
+<col style="width: 13%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>SBB</th>
+<th>ABB(s) implemented</th>
+<th>Status</th>
+<th>WP</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Card renderer core (line + tile)</td>
+<td>Card Layer, Vis Layer (subset)</td>
+<td>new</td>
+<td>WP-1</td>
+</tr>
+<tr class="even">
+<td>Metric catalogs — Email, Order</td>
+<td>Metric Layer</td>
+<td>new</td>
+<td>WP-2</td>
+</tr>
+<tr class="odd">
+<td>Time-series projection</td>
+<td>Projection Layer</td>
+<td>new</td>
+<td>WP-2</td>
+</tr>
+<tr class="even">
+<td>Primitive: <code>trend</code></td>
+<td>Primitive Layer</td>
+<td>new</td>
+<td>WP-3</td>
+</tr>
+<tr class="odd">
+<td>Rule engine + tailorer</td>
+<td>Rule Engine</td>
+<td>new</td>
+<td>WP-4</td>
+</tr>
+<tr class="even">
+<td>Email + Order rule sets</td>
+<td>Rule Engine (content)</td>
+<td>new</td>
+<td>WP-4</td>
+</tr>
+<tr class="odd">
+<td>Primitives: <code>rank</code>, <code>anomaly</code> + <code>bar</code>, <code>heatmap</code> renderers</td>
+<td>Primitive + Vis</td>
+<td>new</td>
+<td>WP-5</td>
+</tr>
+<tr class="even">
+<td>Dashboard surface + auto-synth</td>
+<td>UI Layer</td>
+<td>new</td>
+<td>WP-6</td>
+</tr>
+<tr class="odd">
+<td>Primitives: <code>distribution</code>, <code>funnel</code>, <code>cohort</code> + graph projections</td>
+<td>Primitive + Projection</td>
+<td>new</td>
+<td>WP-7</td>
+</tr>
+<tr class="even">
+<td>Cross-SOR compositions</td>
+<td>Application Layer</td>
+<td>new</td>
+<td>WP-8</td>
+</tr>
+<tr class="odd">
+<td>OAuth auto-refresh &amp; per-inbox reconnect</td>
+<td>Connect capability</td>
+<td><strong>existing</strong></td>
+<td>—</td>
+</tr>
+<tr class="even">
+<td><code>live_inbox</code> live tool</td>
+<td>Observe capability</td>
+<td><strong>existing</strong></td>
+<td>—</td>
+</tr>
+<tr class="odd">
+<td>Email reply w/ threaded send</td>
+<td>Observe capability</td>
+<td><strong>existing</strong></td>
+<td>—</td>
+</tr>
+</tbody>
+</table>
+<h2 id="e.2-transition-architectures">E.2 Transition Architectures</h2>
+<p>Three interim states between current and target.</p>
+<pre><code>Current (T0) ── WP-1..3 ──▶ T1 (First-card proof) ── WP-4..5 ──▶ T2 (Prescriptive v1) ── WP-6..8 ──▶ Target (Full ADF v1)</code></pre>
+<table>
+<colgroup>
+<col style="width: 44%" />
+<col style="width: 55%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Transition</th>
+<th>Exit criteria</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>T1 — First-card proof</td>
+<td><code>trend</code> primitive end-to-end; one rendered Card in chat; manual prescription wording</td>
+</tr>
+<tr class="even">
+<td>T2 — Prescriptive v1</td>
+<td>Rule engine live; three primitives (<code>trend</code>, <code>rank</code>, <code>anomaly</code>); email + order rules; chat surface only</td>
+</tr>
+<tr class="odd">
+<td>Target v1</td>
+<td>Six primitives; dashboard; auto-synth on connect; cross-SOR compositions</td>
+</tr>
+</tbody>
+</table>
+<h2 id="e.3-gap-analysis-summary">E.3 Gap Analysis Summary</h2>
+<table>
+<colgroup>
+<col style="width: 29%" />
+<col style="width: 40%" />
+<col style="width: 29%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Capability</th>
+<th>Source of gap</th>
+<th>Mitigation</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Metric catalogs</td>
+<td>Net new</td>
+<td>WP-2 ships catalogs for 2 entities; remaining entities in WP-5/7</td>
+</tr>
+<tr class="even">
+<td>Rule engine</td>
+<td>Net new</td>
+<td>WP-4 deliverable; fixture + eval harness in same WP</td>
+</tr>
+<tr class="odd">
+<td>Custom renderer</td>
+<td>Build-vs-buy tradeoff</td>
+<td>Custom chosen for visual ceiling — see ADR-0001</td>
+</tr>
+<tr class="even">
+<td>Cross-SOR joins</td>
+<td>Existing <code>accountId</code>/<code>Contact</code> FKs sufficient</td>
+<td>Declarative join paths in WP-7 projection work</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h1 id="phase-f-migration-planning">Phase F — Migration Planning</h1>
+<h2 id="f.1-work-packages">F.1 Work Packages</h2>
+<table>
+<colgroup>
+<col style="width: 10%" />
+<col style="width: 15%" />
+<col style="width: 17%" />
+<col style="width: 35%" />
+<col style="width: 20%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>WP</th>
+<th>Name</th>
+<th>Scope</th>
+<th>Dependencies</th>
+<th>Effort</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>WP-1</td>
+<td>Card renderer core</td>
+<td>Card types, vis spec types, <code>line</code> + <code>tile</code> renderers, empty/loading/error states, export, chat integration</td>
+<td>—</td>
+<td>1 wk</td>
+</tr>
+<tr class="even">
+<td>WP-2</td>
+<td>Metric + projection layer (Email + Order)</td>
+<td>Metric catalogs + time-series projection + tests</td>
+<td>—</td>
+<td>1 wk</td>
+</tr>
+<tr class="odd">
+<td>WP-3</td>
+<td>Primitive: trend</td>
+<td><code>trend</code> impl, agent tool binding, one rule, fixtures</td>
+<td>WP-1, WP-2</td>
+<td>1 wk</td>
+</tr>
+<tr class="even">
+<td>WP-4</td>
+<td>Rule engine + 10 rules</td>
+<td>Engine, tailorer, eval, email + order rules</td>
+<td>WP-3</td>
+<td>1 wk</td>
+</tr>
+<tr class="odd">
+<td>WP-5</td>
+<td><code>rank</code>, <code>anomaly</code>, <code>bar</code>, <code>heatmap</code></td>
+<td>Two primitives + two chart types + rules</td>
+<td>WP-4</td>
+<td>1 wk</td>
+</tr>
+<tr class="even">
+<td>WP-6</td>
+<td>Dashboard surface</td>
+<td>Dashboard page, pin-from-chat, auto-synth on connect, scheduled refresh</td>
+<td>WP-5</td>
+<td>1 wk</td>
+</tr>
+<tr class="odd">
+<td>WP-7</td>
+<td><code>distribution</code>, <code>funnel</code>, <code>cohort</code> + graph projections</td>
+<td>Final primitives, graph impl, donut + funnel renderers</td>
+<td>WP-6</td>
+<td>1 wk</td>
+</tr>
+<tr class="even">
+<td>WP-8</td>
+<td>Cross-SOR compositions</td>
+<td><code>contact_360</code>, <code>customer_revenue_engagement</code>, <code>supplier_risk</code></td>
+<td>WP-7</td>
+<td>1 wk</td>
+</tr>
+</tbody>
+</table>
+<p>Sequential effort: ~8 weeks single-architect. Parallelisable effort (v2+ team): WP-1 + WP-2 run in parallel; WP-5 splits front/backend.</p>
+<h2 id="f.2-risk-register">F.2 Risk Register</h2>
+<table>
+<colgroup>
+<col style="width: 8%" />
+<col style="width: 12%" />
+<col style="width: 23%" />
+<col style="width: 17%" />
+<col style="width: 23%" />
+<col style="width: 14%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>ID</th>
+<th>Risk</th>
+<th>Likelihood</th>
+<th>Impact</th>
+<th>Mitigation</th>
+<th>Owner</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>R-01</td>
+<td>Primitive surface creep past six</td>
+<td>High</td>
+<td>High — erodes quality invariant</td>
+<td>Phase H review required for expansion; ADR needed</td>
+<td>Architect</td>
+</tr>
+<tr class="even">
+<td>R-02</td>
+<td>Vis spec drift (agent produces unrenderable specs)</td>
+<td>Medium</td>
+<td>High</td>
+<td>Constrained spec + JSON-schema validation at Card boundary</td>
+<td>Architect</td>
+</tr>
+<tr class="odd">
+<td>R-03</td>
+<td>Tailorer cost spike</td>
+<td>Medium</td>
+<td>Medium</td>
+<td>Cache by <code>(ruleId, cardHash)</code>; budget alert per tenant</td>
+<td>Architect</td>
+</tr>
+<tr class="even">
+<td>R-04</td>
+<td>Refresh token revocation storm (mass reauth)</td>
+<td>Low</td>
+<td>Medium</td>
+<td><code>needsReauth</code> UI handles gracefully; backfill queue</td>
+<td>Architect</td>
+</tr>
+<tr class="odd">
+<td>R-05</td>
+<td>Projection layer unable to serve sub-2s p95</td>
+<td>Medium</td>
+<td>High</td>
+<td>Pre-aggregated rollups per entity; async cache warm</td>
+<td>Architect</td>
+</tr>
+<tr class="even">
+<td>R-06</td>
+<td>Rule false-positive dismiss rate &gt; 50%</td>
+<td>Medium</td>
+<td>Medium</td>
+<td>Eval gates per rule; 14d rolling telemetry alert; rule retirement pathway</td>
+<td>Architect</td>
+</tr>
+<tr class="odd">
+<td>R-07</td>
+<td>Canonical schema churn mid-build</td>
+<td>Medium</td>
+<td>High</td>
+<td>Additive-only changes; entity version bumps; migration doc</td>
+<td>Architect</td>
+</tr>
+<tr class="even">
+<td>R-08</td>
+<td>LLM provider outage</td>
+<td>Medium</td>
+<td>Medium</td>
+<td>Tailorer cache fallback; rule produces raw draft if LLM unavailable</td>
+<td>Architect</td>
+</tr>
+<tr class="odd">
+<td>R-09</td>
+<td>Cross-tenant data leak via shared cache</td>
+<td>Low</td>
+<td>Catastrophic</td>
+<td>Cache keys always include <code>tenantId</code>; compliance test in CI</td>
+<td>Architect</td>
+</tr>
+<tr class="even">
+<td>R-10</td>
+<td>Dashboard auto-synth picks wrong primitives</td>
+<td>Medium</td>
+<td>Medium</td>
+<td>Auto-synth is user-editable; dismissed cards retrain defaults</td>
+<td>Architect</td>
+</tr>
+</tbody>
+</table>
+<h2 id="f.3-investment-model">F.3 Investment Model</h2>
+<table>
+<thead>
+<tr class="header">
+<th>Phase</th>
+<th>Effort (person-weeks)</th>
+<th>LLM cost impact (Δ$/tenant/day steady)</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>WP-1..3 (T1)</td>
+<td>3</td>
+<td>+0.003</td>
+</tr>
+<tr class="even">
+<td>WP-4..5 (T2)</td>
+<td>2</td>
+<td>+0.015</td>
+</tr>
+<tr class="odd">
+<td>WP-6..8 (Target)</td>
+<td>3</td>
+<td>+0.020</td>
+</tr>
+<tr class="even">
+<td>Steady state</td>
+<td>—</td>
+<td>~0.04</td>
+</tr>
+</tbody>
+</table>
+<p>Target at §A.5: &lt; $0.05/active tenant-day. Budget retained.</p>
+<hr />
+<h1 id="phase-g-implementation-governance">Phase G — Implementation Governance</h1>
+<h2 id="g.1-compliance-review-gates">G.1 Compliance Review Gates</h2>
+<p>Every WP passes four gates before merge:</p>
+<table>
+<colgroup>
+<col style="width: 40%" />
+<col style="width: 60%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Gate</th>
+<th>Reviews</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><strong>G-A Principle compliance</strong></td>
+<td>All 10 principles re-evaluated against WP deliverables</td>
+</tr>
+<tr class="even">
+<td><strong>G-B Type &amp; contract</strong></td>
+<td>Card schema validation; primitive interface conformance; metric catalog typed</td>
+</tr>
+<tr class="odd">
+<td><strong>G-C Test &amp; evaluation</strong></td>
+<td>Primitive fixtures pass; card snapshots match; rule eval rubric ≥ threshold</td>
+</tr>
+<tr class="even">
+<td><strong>G-D Telemetry &amp; cost</strong></td>
+<td>Emits mandated observability; cost projection within budget</td>
+</tr>
+</tbody>
+</table>
+<h2 id="g.2-architecture-contract-template">G.2 Architecture Contract Template</h2>
+<p>Each WP gets a contract in <code>docs/architecture/contracts/WP-NN.md</code>:</p>
+<ol type="1">
+<li>Scope (ABBs / SBBs delivered)</li>
+<li>Principle applicability matrix (AP-01..AP-10 × ✓/N/A)</li>
+<li>Interfaces introduced or modified</li>
+<li>Success metrics (tie to §A.5)</li>
+<li>Risks introduced (update §F.2)</li>
+<li>Review gates satisfied (G-A..G-D sign-off)</li>
+</ol>
+<h2 id="g.3-automated-compliance-in-ci">G.3 Automated Compliance in CI</h2>
+<table>
+<colgroup>
+<col style="width: 41%" />
+<col style="width: 58%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Check</th>
+<th>Mechanism</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Card schema validation</td>
+<td>JSON-schema validator against every Card emitted by fixtures</td>
+</tr>
+<tr class="even">
+<td>Visual regression</td>
+<td>PNG snapshot diff for each rendered chart type</td>
+</tr>
+<tr class="odd">
+<td>Rule eval</td>
+<td>LLM-graded rubric on rule fixture set; threshold alert</td>
+</tr>
+<tr class="even">
+<td>Type conformance</td>
+<td><code>tsc --noEmit</code> (existing)</td>
+</tr>
+<tr class="odd">
+<td>Tenant-cache-key lint</td>
+<td>Grep / AST check: cache-key constructors include <code>tenantId</code></td>
+</tr>
+<tr class="even">
+<td>Principle AP-01</td>
+<td>AST check: primitive files may not import from <code>integrations/connectors/*</code></td>
+</tr>
+</tbody>
+</table>
+<h2 id="g.4-architecture-decision-records-adrs">G.4 Architecture Decision Records (ADRs)</h2>
+<p>ADR-0001 slots in the repository at first merge:</p>
+<blockquote>
+<p><strong>ADR-0001</strong>: Custom constrained visualisation spec over Vega-Lite. <strong>Status</strong>: Accepted. <strong>Context</strong>: Visual polish is a first-order requirement (§A.2 driver 4). <strong>Decision</strong>: Implement a constrained JSON spec + custom D3/Canvas renderer for six chart types. <strong>Consequences</strong>: ~1 week of renderer work; predictable visual quality; agent cannot produce inconsistent chart output.</p>
+</blockquote>
+<p>Subsequent ADRs: primitive-count lock (ADR-0002), rule authoring location (ADR-0003), tenant-custom metric deferral (ADR-0004).</p>
+<hr />
+<h1 id="phase-h-architecture-change-management">Phase H — Architecture Change Management</h1>
+<h2 id="h.1-change-triggers">H.1 Change Triggers</h2>
+<p>A change-management cycle is triggered by any of:</p>
+<ol type="1">
+<li>Request to add/remove a primitive.</li>
+<li>Canonical schema breaking change.</li>
+<li>New SOR whose shape resists existing canonical entities.</li>
+<li>Persistent SLO breach (§A.5 metrics off-target two consecutive weeks).</li>
+<li>Compliance or regulatory requirement change.</li>
+<li>Visual stack re-evaluation (ADR revision).</li>
+</ol>
+<h2 id="h.2-change-assessment-process">H.2 Change Assessment Process</h2>
+<pre><code>Trigger ──▶ Impact assessment (1 ADR draft)
+            │
+            ├─ Affects principles?          → Preliminary Phase review
+            ├─ Affects Phase B/C/D only?    → targeted phase re-entry
+            ├─ Affects migration plan?      → Phase F revision
+            └─ Affects governance?          → Phase G gates update
+
+Assessment ──▶ Architecture Board decision ──▶ ADR merged (Accepted / Rejected / Superseded)</code></pre>
+<h2 id="h.3-release-cadence">H.3 Release Cadence</h2>
+<ul>
+<li><strong>Minor (Card fields, new rules, new metrics)</strong>: rolling merges, no release ceremony.</li>
+<li><strong>Major (new primitive, canonical schema change)</strong>: versioned release with migration note and eval-suite re-baseline.</li>
+<li><strong>Breaking (Card v1 → v2, principle revision)</strong>: deprecation window ≥ 30 days; migration scripts required.</li>
+</ul>
+<hr />
+<h1 id="requirements-management-cross-phase">Requirements Management — Cross-phase</h1>
+<h2 id="r.1-requirements-repository">R.1 Requirements Repository</h2>
+<p>Three levels:</p>
+<ul>
+<li><strong>Strategic requirements</strong> (§A.2 drivers, §A.5 metrics) — durable; changes via Phase H.</li>
+<li><strong>Functional requirements</strong> (per WP) — in each WP Architecture Contract (§G.2).</li>
+<li><strong>Non-functional requirements</strong> (SLOs in §B.3, security in §D.7, coverage in §C1, principles in §P.3) — enforced in CI compliance gates (§G.3).</li>
+</ul>
+<h2 id="r.2-traceability-matrix-strategic-sbb">R.2 Traceability Matrix (Strategic → SBB)</h2>
+<table>
+<colgroup>
+<col style="width: 48%" />
+<col style="width: 29%" />
+<col style="width: 21%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Strategic driver</th>
+<th>Capability</th>
+<th>SBB(s)</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Time-to-value (§A.2 #1)</td>
+<td>Observe → Live query</td>
+<td><code>live_inbox</code> (existing) + WP-3 <code>trend</code> on live-ok</td>
+</tr>
+<tr class="even">
+<td>SOR diversity (§A.2 #2)</td>
+<td>Canonical-first</td>
+<td>Metric catalogs (WP-2), primitive surface (WP-3..7), compositions (WP-8)</td>
+</tr>
+<tr class="odd">
+<td>Prescriptive not descriptive (§A.2 #3)</td>
+<td>Prescribe</td>
+<td>Rule engine (WP-4), rule sets (WP-4, WP-5, WP-7)</td>
+</tr>
+<tr class="even">
+<td>Visual trust (§A.2 #4)</td>
+<td>Present</td>
+<td>Custom renderer (WP-1), chart-type expansion (WP-5, WP-7)</td>
+</tr>
+<tr class="odd">
+<td>Operator economics (§A.2 #5)</td>
+<td>Govern → Cost control</td>
+<td>Cache strategy (§D.5), tailorer cache (§C2.4)</td>
+</tr>
+</tbody>
+</table>
+<h2 id="r.3-requirement-principle-cross-check">R.3 Requirement ↔︎ Principle Cross-Check</h2>
+<p>Every strategic requirement maps to at least one architecture principle. Every principle is consumed by at least one requirement. (Matrix maintained in the repository; not reproduced inline here for brevity.)</p>
+<hr />
+<h1 id="appendices">Appendices</h1>
+<h2 id="appendix-i-glossary">Appendix I — Glossary</h2>
+<p>See Document Conventions (front matter).</p>
+<h2 id="appendix-ii-current-state-implementation-index">Appendix II — Current-State Implementation Index</h2>
+<table>
+<colgroup>
+<col style="width: 39%" />
+<col style="width: 32%" />
+<col style="width: 28%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Subsystem</th>
+<th>File(s)</th>
+<th>Status</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>OAuth auto-refresh</td>
+<td><code>src/core/oauth-refresh.ts</code></td>
+<td>Done</td>
+</tr>
+<tr class="even">
+<td>Email account registry</td>
+<td><code>src/core/email-accounts.ts</code>, <code>src/core/db/mongo.ts</code></td>
+<td>Done</td>
+</tr>
+<tr class="odd">
+<td>State-aware OAuth callback</td>
+<td><code>src/core/auth.ts</code></td>
+<td>Done</td>
+</tr>
+<tr class="even">
+<td>Per-inbox reconnect UI</td>
+<td><code>public/app.js</code>, <code>public/style.css</code></td>
+<td>Done</td>
+</tr>
+<tr class="odd">
+<td>Gmail connector (read + send)</td>
+<td><code>src/integrations/connectors/gmail/index.ts</code></td>
+<td>Done</td>
+</tr>
+<tr class="even">
+<td>Outlook connector (read)</td>
+<td><code>src/integrations/connectors/outlook/index.ts</code></td>
+<td>Done</td>
+</tr>
+<tr class="odd">
+<td>Live inbox tool</td>
+<td><code>src/agents/live-email.ts</code></td>
+<td>Done</td>
+</tr>
+<tr class="even">
+<td>Canonical entities</td>
+<td><code>src/core/canonical/*.ts</code></td>
+<td>Done</td>
+</tr>
+<tr class="odd">
+<td>Agent loop + tool dispatch</td>
+<td><code>src/agents/loop.ts</code>, <code>src/agents/tools.ts</code></td>
+<td>Done</td>
+</tr>
+<tr class="even">
+<td>Analytical primitives</td>
+<td><code>src/analytics/primitives/*.ts</code></td>
+<td><strong>Planned — WP-3+</strong></td>
+</tr>
+<tr class="odd">
+<td>Rule engine</td>
+<td><code>src/analytics/rules/*.ts</code></td>
+<td><strong>Planned — WP-4</strong></td>
+</tr>
+<tr class="even">
+<td>Card renderer</td>
+<td><code>public/cards/*</code></td>
+<td><strong>Planned — WP-1</strong></td>
+</tr>
+</tbody>
+</table>
+<h2 id="appendix-iii-non-goals-v1">Appendix III — Non-Goals (v1)</h2>
+<ul>
+<li>Multi-user-per-tenant with RBAC.</li>
+<li>Tenant-authored custom metrics, rules, or primitives.</li>
+<li>Real-time streaming analytics.</li>
+<li>Write-back beyond email reply.</li>
+<li>Open-ended visualisation freestyling.</li>
+</ul>
+<hr />
+<p><strong>End of Architecture Definition Document.</strong></p>
+</body>
+</html>
