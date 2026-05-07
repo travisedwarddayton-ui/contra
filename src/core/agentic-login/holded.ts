@@ -90,30 +90,49 @@ export const holdedExtractor: AgenticLoginExtractor = {
     await navigateToApiKeysPage(page, ctx);
     await page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
 
-    // 1. Try to reuse an existing key — looks for the typical Holded API
-    //    key shape (32+ char hex/base64) anywhere on the page.
+    // 1. Try to reuse an existing key. We prefer one we created
+    //    ourselves (description matches /contra/i) so repeat connects
+    //    don't pile up duplicate keys; otherwise reuse the first key.
+    //    Per Holded's docs only the FIRST key created on the account has
+    //    read+write, all later keys are read-only — so creating a new
+    //    key on accounts that already have one would actively be worse
+    //    than reuse.
     const existing = await readKeyFromPage(page);
     if (existing) {
-      ctx.emit('extracted', 'Reused existing Holded API key.');
-      return { apiKey: existing };
+      const label = existing.description ? ` ("${existing.description}")` : '';
+      ctx.emit('extracted', `Reusing existing Holded API key${label} — no new key created.`);
+      return { apiKey: existing.key };
     }
 
-    // 2. Create a new one.
-    ctx.emit('creating-key', 'Creating a new "Contra integration" API key…');
+    // 2. No keys exist yet — create one named "Contra".
+    ctx.emit('creating-key', 'Creating a new "Contra" API key…');
     const createBtn = page.locator(
-      'button:has-text("Create"), button:has-text("Add"), button:has-text("New API"), button:has-text("Crear")',
+      [
+        'button:has-text("New Api Key")',
+        'button:has-text("New API Key")',
+        'button:has-text("Nueva API Key")',
+        'button:has-text("Crear API Key")',
+        'button:has-text("Create")',
+        'button:has-text("Crear")',
+        'button:has-text("Add")',
+        '[role=button]:has-text("New Api Key")',
+      ].join(', '),
     ).first();
     if (!(await createBtn.isVisible({ timeout: 5_000 }).catch(() => false))) {
       throw new Error('Holded API-key page didn\'t expose a Create button — UI may have changed.');
     }
     await createBtn.click();
 
-    const nameField = page.locator('input[name="name"], input[placeholder*="name" i], input[placeholder*="nombre" i]').first();
+    const nameField = page.locator(
+      'input[name="name"], input[name="description"], input[placeholder*="name" i], input[placeholder*="nombre" i], input[placeholder*="description" i], input[placeholder*="descripción" i]',
+    ).first();
     if (await nameField.isVisible({ timeout: 3_000 }).catch(() => false)) {
-      await nameField.fill('Contra integration');
+      await nameField.fill('Contra');
     }
 
-    const confirm = page.locator('button:has-text("Save"), button:has-text("Create"), button:has-text("Guardar"), button:has-text("Crear")').last();
+    const confirm = page.locator(
+      'button:has-text("Save"), button:has-text("Create"), button:has-text("Guardar"), button:has-text("Crear")',
+    ).last();
     if (await confirm.isVisible({ timeout: 3_000 }).catch(() => false)) {
       await confirm.click();
     }
@@ -124,7 +143,7 @@ export const holdedExtractor: AgenticLoginExtractor = {
       throw new Error('Created an API key but couldn\'t read it back from the DOM. Try again or report a screenshot.');
     }
     ctx.emit('extracted', 'API key created — wiring up Contra…');
-    return { apiKey: newKey };
+    return { apiKey: newKey.key };
   },
 
   async register(creds, ctx) {
@@ -194,15 +213,59 @@ async function is404(page: Page): Promise<boolean> {
   return false;
 }
 
-async function readKeyFromPage(page: Page): Promise<string | null> {
+/**
+ * Scrape the API-keys page for an existing key. Returns the key + its
+ * description (the row's first column) if found. Holded renders keys
+ * in `<td>` cells, not in `<input>`/`<code>`, so the previous selector-
+ * based approach missed them; this walks the whole body text instead.
+ *
+ * Selection priority:
+ *   1. Any row whose description matches /contra/i — i.e. a key we
+ *      created on a previous run.
+ *   2. The first key on the page — Holded only grants read+write on the
+ *      first key created, so reusing whatever's there is correct
+ *      behaviour.
+ */
+async function readKeyFromPage(
+  page: Page,
+): Promise<{ key: string; description: string | null } | null> {
   return page.evaluate(() => {
-    const candidates: string[] = [];
-    document.querySelectorAll('input,code,pre,span').forEach((el) => {
-      const s = (el as HTMLInputElement).value ?? el.textContent ?? '';
-      if (typeof s === 'string' && /^[a-f0-9]{32,}$/i.test(s.trim())) {
-        candidates.push(s.trim());
+    const txt = document.body?.innerText || '';
+    if (!txt) return null;
+    const lines = txt.split('\n').map(l => l.trim()).filter(Boolean);
+    const isHeader = (s: string) =>
+      /^(Description|APIKEY|Status|API|Descripción|Estado)$/i.test(s);
+    const hexLine = /^[a-f0-9]{32,}$/i;
+
+    let firstAny: { key: string; description: string | null } | null = null;
+    let contraNamed: { key: string; description: string | null } | null = null;
+
+    // For each hex line, the description is the closest non-header,
+    // non-hex line above it (Holded's table renders cells vertically in
+    // innerText: description on one line, key on the next).
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      const inline = ln.match(/\b[a-f0-9]{32,}\b/i);
+      if (!inline) continue;
+      const key = inline[0];
+
+      let description: string | null = null;
+      for (let j = i - 1; j >= Math.max(0, i - 6); j--) {
+        const cand = lines[j];
+        if (hexLine.test(cand)) continue;
+        if (isHeader(cand)) continue;
+        // Status column on Holded is just "1" or "0" — skip those too
+        if (/^\d+$/.test(cand)) continue;
+        description = cand;
+        break;
       }
-    });
-    return candidates[0] ?? null;
+
+      const entry = { key, description };
+      if (description && /contra/i.test(description) && !contraNamed) {
+        contraNamed = entry;
+      }
+      if (!firstAny) firstAny = entry;
+    }
+    return contraNamed ?? firstAny;
   });
 }

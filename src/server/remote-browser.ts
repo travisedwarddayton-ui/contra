@@ -145,10 +145,11 @@ export function attachRemoteBrowserRoutes(app: Express): void {
       };
       states.set(browserSession.sessionId, state);
 
+      const primerSuffix = extractor.mode === 'primer' ? '&mode=primer' : '';
       return res.json({
         status:    'remote-browser-ready',
         sessionId: browserSession.sessionId,
-        popupUrl:  `/remote-browser.html?integrationId=${encodeURIComponent(id)}&sessionId=${encodeURIComponent(browserSession.sessionId)}&name=${encodeURIComponent(extractor.name)}`,
+        popupUrl:  `/remote-browser.html?integrationId=${encodeURIComponent(id)}&sessionId=${encodeURIComponent(browserSession.sessionId)}&name=${encodeURIComponent(extractor.name)}${primerSuffix}`,
       });
     } catch (err: any) {
       console.error(`[remote-browser/start] FAILED tenant=${tenantId} integration=${id}: ${err?.message ?? err}`);
@@ -316,6 +317,20 @@ async function runExtractionPipeline(state: SessionState): Promise<void> {
       broadcast(state, { stage, message });
     },
   };
+
+  // Primer mode (e.g. Google account primer): no extraction, no register,
+  // no auto-teardown. The session lives until the user clicks "Done" in
+  // the popup, which calls the cancel endpoint → teardown →
+  // persistTenantBrowser saves cookies for the tenant. That's the whole
+  // point — populate the jar so future real Connect flows see all the
+  // user's Google accounts in the picker.
+  if (state.extractor.mode === 'primer') {
+    broadcast(state, {
+      stage:   'primer-ready',
+      message: `Sign into the ${state.extractor.name} accounts you want available for future Connect flows. Click Done when finished.`,
+    });
+    return;
+  }
 
   await waitForLogin(state);
   state.status = 'extracting';

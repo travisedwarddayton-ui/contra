@@ -106,6 +106,18 @@
     const urlBar = document.getElementById('url-bar');
 
     // ── Status (SSE) ─────────────────────────────────────────────────────
+    // Once the dispatcher detects login it transitions through stages
+    // like detecting → navigating → extracting → creating-key →
+    // extracted. We hide the live page during that window so the user
+    // doesn't watch the agent click through Settings → Developers → API
+    // and see existing API keys in plaintext. A brief "Connecting…"
+    // overlay is friendlier and faster-feeling.
+    const HIDE_LIVE_FRAME_STAGES = new Set([
+      'detecting', 'navigating', 'extracting', 'creating-key', 'extracted',
+    ]);
+    const loadingTitle  = document.getElementById('loading-title');
+    const loadingDetail2 = document.getElementById('loading-detail');
+
     const sse = new EventSource(sseUrl);
     sse.onmessage = (e) => {
       try {
@@ -118,6 +130,11 @@
           st === 'failed'     ? 'fail' :
           'work'
         );
+        if (HIDE_LIVE_FRAME_STAGES.has(st)) {
+          overlay.classList.remove('hidden');
+          if (loadingTitle)   loadingTitle.textContent  = st === 'extracted' ? 'Connected' : 'Finishing setup…';
+          if (loadingDetail2) loadingDetail2.textContent = message;
+        }
         if (st === 'extracted') {
           // Tell the opener we're done, then close ourselves after a beat.
           if (window.opener) {

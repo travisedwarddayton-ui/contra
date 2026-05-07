@@ -29,6 +29,17 @@ export interface AgenticLoginExtractor {
   id: string;
   /** Human label for status copy ("Sign in to <name>…"). */
   name: string;
+  /**
+   * 'extract' (default): the standard wait-for-login → extract → register
+   *   pipeline. Used by every real provider.
+   * 'primer': open the popup at loginUrl and *do nothing else*. The user
+   *   signs into whatever accounts they want; the session stays alive
+   *   until they click Done; teardown persists cookies via the same
+   *   browser-state.json the real extractors share. Used to pre-seed the
+   *   tenant's cookie jar with Google accounts so future Connect flows
+   *   show the full account picker on first paint.
+   */
+  mode?: 'extract' | 'primer';
   /** Where to navigate the user. The popup waits on this URL until the user signs in. */
   loginUrl: string;
   /**
