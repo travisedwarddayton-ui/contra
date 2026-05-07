@@ -224,6 +224,21 @@ async function onConnection(ws: WebSocket, sessionId: string): Promise<void> {
   try { ws.send(JSON.stringify({ type: 'navigated', url: page.url() })); } catch { /* ignore */ }
 
   // ── Inbound: client input events → Playwright ─────────────────────────
+  //
+  // Keyboard model (matches the client, see public/remote-browser.html):
+  //   { type: 'type',  text }    →  page.keyboard.insertText(text)
+  //                                 actually inserts characters into the
+  //                                 focused input. This is what makes
+  //                                 typing work — keyboard.down/up alone
+  //                                 only emit keydown/keyup events without
+  //                                 inserting text.
+  //   { type: 'press', key }     →  page.keyboard.press(key)
+  //                                 'Tab' | 'Enter' | 'Backspace' |
+  //                                 'Control+v' | 'Shift+ArrowDown' | …
+  //
+  // Mouse: down/up include x/y so we always re-position the cursor before
+  // pressing. Otherwise quick pointer movements between down and up land
+  // the click on the wrong element.
   ws.on('message', async (msg) => {
     let ev: any;
     try { ev = JSON.parse(msg.toString()); } catch { return; }
@@ -237,23 +252,26 @@ async function onConnection(ws: WebSocket, sessionId: string): Promise<void> {
           await page.mouse.down({ button: ev.button === 2 ? 'right' : ev.button === 1 ? 'middle' : 'left' });
           break;
         case 'mouseup':
+          if (typeof ev.x === 'number' && typeof ev.y === 'number') {
+            await page.mouse.move(ev.x, ev.y);
+          }
           await page.mouse.up({ button: ev.button === 2 ? 'right' : ev.button === 1 ? 'middle' : 'left' });
           break;
         case 'click':
-          // Convenience for rapid taps where mousedown/mouseup get split across frames.
           await page.mouse.click(ev.x, ev.y, { button: ev.button === 2 ? 'right' : 'left' });
           break;
         case 'wheel':
           await page.mouse.wheel(ev.deltaX || 0, ev.deltaY || 0);
           break;
-        case 'keydown':
-          await page.keyboard.down(ev.key);
+        case 'type':
+          if (typeof ev.text === 'string' && ev.text.length > 0) {
+            await page.keyboard.insertText(ev.text);
+          }
           break;
-        case 'keyup':
-          await page.keyboard.up(ev.key);
-          break;
-        case 'input':
-          await page.keyboard.insertText(String(ev.text ?? ''));
+        case 'press':
+          if (typeof ev.key === 'string' && ev.key.length > 0) {
+            await page.keyboard.press(ev.key);
+          }
           break;
       }
     } catch { /* drop bad input */ }

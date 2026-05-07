@@ -175,33 +175,53 @@
     canvas.addEventListener('contextmenu',(e) => { e.preventDefault(); });
     canvas.addEventListener('wheel',      (e) => { e.preventDefault(); const p = pageCoords(e); send({ type: 'wheel', ...p, deltaX: e.deltaX, deltaY: e.deltaY }); }, { passive: false });
 
-    // Keyboard — only when canvas is focused, so the user can scroll the
-    // popup chrome itself with the window's normal handlers.
+    // Keyboard. We split into two paths server-side:
+    //   - PRINTABLE characters (length-1 e.key with no Ctrl/Meta/Alt) →
+    //     insertText, which actually inserts the character into whatever
+    //     input field is focused server-side. This is what was missing
+    //     before: keyboard.down/up alone DOES NOT insert text.
+    //   - NAV / MODIFIED keys (Tab, Enter, Backspace, arrows, Ctrl+V, …) →
+    //     a serialized "Modifier+Key" string for page.keyboard.press.
+    // We also ensure the canvas can actually receive keydown events: it has
+    // tabindex=0 and gets focused on mousedown.
     canvas.addEventListener('keydown', (e) => {
+      const key = e.key;
+      const printable = key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey;
+      if (printable) {
+        e.preventDefault();
+        // Note: e.key already accounts for shift (e.g. 'A' for Shift+a),
+        // so we don't need to forward the shift modifier separately.
+        send({ type: 'type', text: key });
+      } else if (e.metaKey) {
+        // Don't trap Cmd-shortcuts — let the user keep ⌘W / ⌘T / ⌘Tab
+        // working on the popup window itself.
+        return;
+      } else {
+        e.preventDefault();
+        const parts = [];
+        if (e.ctrlKey)  parts.push('Control');
+        if (e.altKey)   parts.push('Alt');
+        if (e.shiftKey && key.length !== 1) parts.push('Shift');
+        parts.push(key);
+        send({ type: 'press', key: parts.join('+') });
+      }
+    });
+
+    // Paste support: when the user pastes (⌘V or Ctrl+V), capture the
+    // clipboard text on the client side and forward it to the server.
+    // Server-side keyboard.press('Control+v') would paste from the SERVER's
+    // clipboard, not the user's — so we have to forward the bytes ourselves.
+    canvas.addEventListener('paste', (e) => {
       e.preventDefault();
-      // Capture printable text via 'beforeinput' (covers IME, paste). For
-      // navigation keys we send keydown directly.
-      const navKeys = ['Tab', 'Enter', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape', 'Home', 'End', 'PageUp', 'PageDown'];
-      if (navKeys.includes(e.key) || e.ctrlKey || e.metaKey || e.altKey) {
-        send({ type: 'keydown', key: e.key, code: e.code });
-      }
+      const text = (e.clipboardData || window.clipboardData)?.getData('text/plain') || '';
+      if (text) send({ type: 'type', text });
     });
-    canvas.addEventListener('keyup', (e) => {
-      const navKeys = ['Tab', 'Enter', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Escape', 'Home', 'End', 'PageUp', 'PageDown'];
-      if (navKeys.includes(e.key) || e.ctrlKey || e.metaKey || e.altKey) {
-        send({ type: 'keyup', key: e.key, code: e.code });
-      }
-    });
-    // beforeinput catches characters from any source — keypress, IME, paste.
-    canvas.addEventListener('beforeinput', (e) => {
-      if (e.data) send({ type: 'input', text: e.data });
-    });
-    // contenteditable trick — make canvas accept text input via beforeinput.
-    canvas.setAttribute('contenteditable', 'true');
-    canvas.style.caretColor = 'transparent';
 
     // Auto-focus so the user can type right away after the page renders.
     canvas.focus();
+    // If the user clicks back into the popup chrome and then onto the
+    // canvas, refocus on each frame paint to avoid silent dead-keys.
+    canvas.addEventListener('click', () => canvas.focus());
   })();
   </script>
 </body>
