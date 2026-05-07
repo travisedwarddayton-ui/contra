@@ -12,6 +12,7 @@ services:
       FALKORDB_PORT: 6379
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      BROWSERLESS_URL: ws://browserless:3000
     depends_on:
       mongo:
         condition: service_healthy
@@ -19,6 +20,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      browserless:
+        condition: service_started
     restart: unless-stopped
 
   # ── MongoDB ────────────────────────────────────────────────────────────────
@@ -49,6 +52,25 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+    restart: unless-stopped
+
+  # ── Browserless (Chromium with CDP — backs the agentic-login remote browser) ──
+  # Used by integrations whose API auth flow needs the user to log in to the
+  # provider with their normal credentials (Holded today). Contra's server
+  # connects to this container via Playwright CDP, opens the provider's login
+  # page, screencasts it to the user's popup over WebSocket, forwards
+  # input back. Once login is detected, the agent script takes over and
+  # extracts the API key. Browserless v1 (free, FOSS) is what's exposed here.
+  browserless:
+    image: browserless/chrome:latest
+    environment:
+      CONNECTION_TIMEOUT: 600000
+      MAX_CONCURRENT_SESSIONS: "10"
+      KEEP_ALIVE: "true"
+    # Internal only — contra reaches it via http://browserless:3000 inside the
+    # network. No host port exposed (sandboxed, only contra talks to it).
+    expose:
+      - "3000"
     restart: unless-stopped
 
   # ── Redis (BullMQ queues, per-tenant key-prefix isolation) ────────────────

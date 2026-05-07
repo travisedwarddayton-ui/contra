@@ -3,7 +3,14 @@ import express from 'express';
 import session from 'express-session';
 import MongoStore from 'connect-mongo';
 import path from 'path';
+import http from 'node:http';
 import { fileURLToPath } from 'url';
+import { setBrowserCloudProvider } from './core/browser-cloud/index.js';
+import { browserlessProvider } from './core/browser-cloud/browserless.js';
+import {
+  attachRemoteBrowserRoutes,
+  attachRemoteBrowserWs,
+} from './server/remote-browser.js';
 
 import { ensureIndexes, getSystemMongoUri } from './core/db/mongo.js';
 import {
@@ -446,6 +453,15 @@ app.delete('/api/integrations/holded/cert', requireAuthApi, async (req, res) => 
  *   - returns either { status:'connected', tools:[...] } or { status:'oauth-required', authUrl }
  * On success, schedules the recurring refresh job and registers tenant workers.
  */
+
+// Remote-browser flow (Phase 3f): user clicks Connect on Holded → server
+// spins up a real Chromium via Browserless, the popup window streams it to
+// the user via WebSocket, the user signs in to Holded normally, and the
+// agent script extracts the API key on success. Routes/WS bridge live in
+// server/remote-browser.ts; the boot wires the WebSocketServer at the end
+// of this file.
+attachRemoteBrowserRoutes(app);
+
 app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
   const { id } = req.params;
   const tenantId = tenantIdFromSession(req);
@@ -1190,9 +1206,16 @@ async function start() {
     await ensureIndexes();
     await ensureAllTenantsInitialized();
     await bootstrapAllTenantWorkers(personsCol);
+    setBrowserCloudProvider(browserlessProvider);
     console.log(`[contra] BUILD_HASH=${BUILD_HASH}`);
-    app.listen(PORT, () => {
-      console.log(`[contra] Listening on port ${PORT}`);
+
+    // Switch from app.listen() to http.createServer() so we can attach a
+    // WebSocketServer on the same port for the remote-browser stream
+    // endpoint. The WS handler delegates to server/remote-browser.ts.
+    const httpServer = http.createServer(app);
+    attachRemoteBrowserWs(httpServer);
+    httpServer.listen(PORT, () => {
+      console.log(`[contra] Listening on port ${PORT} (HTTP + WS)`);
     });
   } catch (err: any) {
     console.error('[contra] Startup failed:', err.message);

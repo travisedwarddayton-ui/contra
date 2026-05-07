@@ -1190,6 +1190,14 @@ function runIntegrationAction(card) {
   // which plans the path (oauth / apikey / cross-system-discovery) and
   // returns a structured result. Render the right step based on result.status.
   if (authType === 'agent') {
+    // Holded uses the remote-browser flow (Phase 3f): user signs in to
+    // Holded in a popup window streamed from a server-side Chromium, the
+    // agent extracts an API key, then closes the popup. The user never
+    // sees an API key.
+    if (id === 'holded') {
+      startRemoteBrowserFlow(id);
+      return;
+    }
     handleAgentConnect(id);
     return;
   }
@@ -1214,6 +1222,64 @@ function runIntegrationActionById(id) {
     },
   };
   runIntegrationAction(fakeCard);
+}
+
+/**
+ * Remote-browser flow (Phase 3f). Opens a popup window pointing at a small
+ * loader page, then asks the server to spin up a remote Chromium session.
+ * Once the server returns the popup URL, we redirect the popup to it.
+ *
+ * Why open the popup BEFORE the API call: popup blockers only allow
+ * window.open() inside a user-gesture handler. By the time the await
+ * resolves we'd be outside that gesture and most browsers would block.
+ *
+ * The popup itself handles the WebSocket stream + SSE status; on success
+ * it postMessage()s us so we can refresh the integration list.
+ */
+function startRemoteBrowserFlow(integrationId) {
+  const intg = integrations.find(i => i.id === integrationId);
+  // about:blank popup with sensible window features.
+  const popup = window.open('about:blank', 'contra-remote-browser', 'width=1320,height=920');
+  if (!popup) {
+    alert(`Pop-up blocked. Please allow pop-ups for this site so the agent can sign you in to ${intg?.name || integrationId}.`);
+    return;
+  }
+  popup.document.write(
+    `<!DOCTYPE html><html><body style="margin:0;background:#0f0f17;color:#f5f5fa;font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh">
+       <div style="text-align:center">
+         <div style="font-size:14px;color:#888">Starting agentic-login session for ${esc(intg?.name || integrationId)}…</div>
+       </div>
+     </body></html>`
+  );
+  apiFetch(`/api/integrations/${integrationId}/remote-browser/start`, { method: 'POST' })
+    .then((res) => {
+      if (res.status === 'remote-browser-ready' && res.popupUrl) {
+        popup.location.href = res.popupUrl;
+      } else {
+        popup.close();
+        alert(`Could not start the connection: ${res?.error || 'unknown error'}`);
+      }
+    })
+    .catch((err) => {
+      try { popup.close(); } catch {}
+      alert(`Could not start the connection: ${err.message}`);
+    });
+
+  // Listen for the popup's success/failure message.
+  const onMessage = async (e) => {
+    if (e.origin !== location.origin) return;
+    const m = e.data;
+    if (!m || m.type !== 'contra-remote-browser') return;
+    window.removeEventListener('message', onMessage);
+    if (m.ok) {
+      showToast(`Connected ${intg?.name || integrationId}.`, 'success');
+      integrations = await apiFetch('/api/integrations').catch(() => integrations);
+      rerenderMarketplace();
+    } else {
+      showToast(`Could not connect ${intg?.name || integrationId}: ${m.error || 'unknown error'}`, 'error');
+    }
+  };
+  window.addEventListener('message', onMessage);
 }
 
 async function handleAgentConnect(id) {
