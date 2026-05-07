@@ -536,8 +536,10 @@ html, body { height: 100%; font-family: var(--font); font-size: 14px; }
 .integration-card.connected { border-color: var(--accent); }
 .integration-card.connected .integration-card-main { background: #f1f0ff; cursor: default; }
 
-/* Onboarding-wizard select-then-next: highlight the picked card distinctly
-   from connected (different shade) so users see what they're about to act on. */
+/* Select-then-next: highlight the picked card and reveal an inline action
+   row with "Cancel" + "Connect <Name> →" right on the card. Keeps the
+   call-to-action close to the user's click in both onboarding wizard and
+   settings modal. */
 .integration-card.selected { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(91, 91, 214, .25); }
 .integration-card.selected .integration-card-main { background: #eef2ff; }
 .integration-card.selected .integration-card-main::after {
@@ -547,6 +549,23 @@ html, body { height: 100%; font-family: var(--font); font-size: 14px; }
   font-size: 14px;
   font-weight: 700;
   color: var(--accent);
+}
+.integration-card-action-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px 12px;
+  border-top: 1px dashed #e0e0ea;
+  background: #f6f6ff;
+}
+.integration-card-action-row .integration-card-action-hint {
+  flex: 1;
+  font-size: 12px;
+  color: #555;
+}
+.integration-card-action-row .btn {
+  font-size: 12px;
+  padding: 6px 12px;
 }
 .integration-card.disabled { opacity: .5; cursor: default; }
 .integration-card.disabled .integration-card-main { cursor: default; }

@@ -708,60 +708,24 @@ async function renderObIntegrations() {
 }
 
 /**
- * Render the wizard footer based on selection state.
- *
- *   No selection      → "← Back"  +  "Skip · Let's go →"  (finish onboarding)
- *   Has selection     → "← Back"  +  "Connect <Name> →"   (start connect flow)
- *
- * Called from renderObIntegrations and again every time selectedIntegrationId
- * changes (on click).
+ * Wizard footer for the integration step. Stays simple and stable — the
+ * actual "Connect <Name> →" affordance lives INLINE on the selected card
+ * (rendered by renderIntegrationCard), not down here. That keeps the
+ * call-to-action close to the user's click and removes the discoverability
+ * problem of having to find a button at the bottom of a long modal.
  */
 function renderObIntegrationsFooter() {
   const footer = document.getElementById('ob-footer');
   if (!footer) return;
-  const sel = selectedIntegrationId
-    ? integrations.find(i => i.id === selectedIntegrationId)
-    : null;
-
-  footer.innerHTML = sel
-    ? `<button class="btn btn-ghost" id="ob-back-btn">← Back</button>
-       <span class="ob-footer-spacer" style="flex:1"></span>
-       <button class="btn btn-ghost btn-sm" id="ob-deselect-btn" style="margin-right:8px">Cancel</button>
-       <button class="btn btn-primary" id="ob-connect-btn">Connect ${esc(sel.name)} →</button>`
-    : `<button class="btn btn-ghost" id="ob-back-btn">← Back</button>
-       <span class="ob-footer-spacer" style="flex:1"></span>
-       <button class="btn btn-primary" id="ob-finish-btn">Let's go →</button>`;
-
+  footer.innerHTML = `
+    <button class="btn btn-ghost" id="ob-back-btn">← Back</button>
+    <span class="ob-footer-spacer" style="flex:1"></span>
+    <button class="btn btn-primary" id="ob-finish-btn">Let's go →</button>
+  `;
   document.getElementById('ob-back-btn').addEventListener('click', () => {
     obStep = 0; renderObStep();
   });
-  if (sel) {
-    document.getElementById('ob-deselect-btn').addEventListener('click', () => {
-      selectedIntegrationId = null;
-      const body = document.getElementById('ob-body');
-      if (body) renderIntegrationGrid(body);
-      renderObIntegrationsFooter();
-    });
-    document.getElementById('ob-connect-btn').addEventListener('click', () => {
-      // Find the rendered card for the selected integration and run the
-      // existing connect dispatch on it.
-      const body = document.getElementById('ob-body');
-      const card = body?.querySelector(`.integration-card[data-id="${cssEscape(sel.id)}"]`);
-      const id = sel.id;
-      selectedIntegrationId = null;
-      // Snap the footer back to the default state immediately — the connect
-      // flow itself takes over the cred-form-area / navigates the page.
-      renderObIntegrationsFooter();
-      if (card) {
-        runIntegrationAction(card);
-      } else {
-        // Card filtered out of view — fall back to id-based dispatch.
-        runIntegrationActionById(id);
-      }
-    });
-  } else {
-    document.getElementById('ob-finish-btn').addEventListener('click', finishOnboarding);
-  }
+  document.getElementById('ob-finish-btn').addEventListener('click', finishOnboarding);
 }
 
 // CSS.escape for IDs we put into selectors. Older browsers fall back to a
@@ -833,14 +797,41 @@ function renderIntegrationGrid(container) {
     });
   });
 
-  // Per-card-body click (main row only): connect fresh / credential form
+  // Per-card-body click (main row only): toggle selection (or pass through
+  // for coming-soon / partner / connected cards — see handleIntegrationClick).
   container.querySelectorAll('.integration-card:not(.disabled)').forEach(card => {
     const main = card.querySelector('.integration-card-main');
     if (!main) return;
     main.addEventListener('click', (e) => {
       if (e.target.closest('.integration-action')) return;
       if (e.target.closest('.inbox-row')) return;
+      if (e.target.closest('.integration-card-action-row')) return; // inline buttons handle themselves
       handleIntegrationClick(card);
+    });
+  });
+
+  // Inline "Connect <Name> →" button on the selected card — the actual
+  // trigger for the connect flow. Reads the id off the button itself so we
+  // don't have to walk the DOM.
+  container.querySelectorAll('[data-action="connect-selected"]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.id;
+      selectedIntegrationId = null;            // consume the selection
+      runIntegrationActionById(id);
+      // Pull the form area into view so the user always sees what's happening,
+      // even if the list above it is long.
+      requestAnimationFrame(() => {
+        const area = document.getElementById('cred-form-area');
+        if (area) area.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+    });
+  });
+  container.querySelectorAll('[data-action="cancel-select"]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      selectedIntegrationId = null;
+      rerenderMarketplace();
     });
   });
 
@@ -927,14 +918,24 @@ function renderIntegrationCard(intg) {
     ? renderInboxList(intg)
     : '';
 
+  // Inline action row — shown when the card is selected. Renders a clear
+  // "Connect <Name> →" button right on the card (much more discoverable
+  // than the footer-only approach). Works in both onboarding and settings.
+  const isSelected = intg.id === selectedIntegrationId && !intg.connected;
+  const actionRow = isSelected ? `
+    <div class="integration-card-action-row">
+      <span class="integration-card-action-hint">Ready to connect ${esc(intg.name)}?</span>
+      <button class="btn btn-ghost btn-sm" data-action="cancel-select">Cancel</button>
+      <button class="btn btn-primary btn-sm" data-action="connect-selected" data-id="${esc(intg.id)}">Connect ${esc(intg.name)} →</button>
+    </div>
+  ` : '';
+
   // A card is truly `.disabled` (muted, unclickable) only when it has no
   // guidance path. Partner integrations with guidance stay active — clicking
   // opens the guidance modal.
   const hasGuidance = !!intg.guidance || intg.authType === 'partner';
   const isDisabled = intg.comingSoon && !hasGuidance;
   const isGated = intg.comingSoon && hasGuidance;
-
-  const isSelected = intg.id === selectedIntegrationId && !intg.connected;
 
   return `
     <div class="integration-card${intg.connected ? ' connected' : ''}${isDisabled ? ' disabled' : ''}${isGated ? ' gated' : ''}${intg.needsReauth ? ' needs-reauth' : ''}${isSelected ? ' selected' : ''}"
@@ -943,6 +944,7 @@ function renderIntegrationCard(intg) {
          data-category="${esc(intg.category)}"
          data-complexity="${esc(intg.onboardingComplexity || 'instant')}">
       ${mainRow}
+      ${actionRow}
       ${subbody}
     </div>
   `;
@@ -1087,17 +1089,19 @@ async function disconnectInbox(accountId, address) {
 }
 
 /**
- * Card click dispatcher.
+ * Card click dispatcher (universal select-then-next).
  *
- * In the **onboarding wizard** (select-then-next mode), clicking a selectable
- * integration just toggles selection — the actual connect flow is started by
- * the footer's "Connect <Name> →" button. Connected, coming-soon, partner,
- * and disabled cards still pass straight through (those open guidance modals
- * or are no-ops, which is the right immediate behaviour).
+ * Clicking ANY selectable integration card toggles selection — both in the
+ * onboarding wizard and in the settings modal. The selected card grows an
+ * inline "Connect <Name> →" button (rendered by renderIntegrationCard) that
+ * is the actual connect trigger. This keeps the call-to-action right where
+ * the user clicked, regardless of how long the marketplace list is.
  *
- * In the **settings modal** (immediate mode), clicking a card runs the
- * connect flow right away — power users adding a single integration don't
- * need the extra step.
+ * Non-selectable cards pass straight through to their existing immediate
+ * behaviour:
+ *   - connected             → no-op (use ✕ to disconnect)
+ *   - coming-soon / partner → guidance modal
+ *   - disabled              → no-op
  */
 function handleIntegrationClick(card) {
   const id = card.dataset.id;
@@ -1105,21 +1109,39 @@ function handleIntegrationClick(card) {
   const intg = integrations.find(i => i.id === id);
   if (!intg) return;
 
-  // Onboarding wizard select-then-next behaviour.
-  // Cards that route through guidance / are already connected / are
-  // partner-approval-gated bypass selection — they still need their existing
-  // immediate behaviour (opens the guidance modal etc).
-  const inOnboarding = !!card.closest('#ob-body');
-  const selectable   = !intg.connected && !intg.comingSoon && authType !== 'partner';
-  if (inOnboarding && selectable) {
-    selectedIntegrationId = (selectedIntegrationId === id) ? null : id;
+  // Coming-soon / partner cards always show the guidance modal — there's no
+  // form to render, no need for a select step.
+  if (intg.comingSoon || authType === 'partner') {
+    runIntegrationAction(card);
+    return;
+  }
+  // Already-connected cards: no-op on body click. The ✕ disconnect button
+  // is the affordance.
+  if (intg.connected) return;
+
+  // Toggle selection, re-render the marketplace + (in the wizard) the footer.
+  selectedIntegrationId = (selectedIntegrationId === id) ? null : id;
+  rerenderMarketplace();
+}
+
+/**
+ * Re-render whichever marketplace container is currently visible. Both
+ * onboarding wizard (`ob-body`) and settings modal (`integration-modal-body`)
+ * use the same renderer; we pick the one whose modal is actually shown.
+ */
+function rerenderMarketplace() {
+  const obModal = document.getElementById('onboarding-modal');
+  const intgModal = document.getElementById('integration-modal');
+  const obOpen   = obModal   && obModal.style.display === 'flex';
+  const intgOpen = intgModal && intgModal.style.display === 'flex';
+  if (obOpen) {
     const body = document.getElementById('ob-body');
     if (body) renderIntegrationGrid(body);
     renderObIntegrationsFooter();
-    return;
+  } else if (intgOpen) {
+    const body = document.getElementById('integration-modal-body');
+    if (body) renderIntegrationGrid(body);
   }
-
-  runIntegrationAction(card);
 }
 
 /**
@@ -1199,6 +1221,7 @@ async function handleAgentConnect(id) {
   const area = document.getElementById('cred-form-area');
   if (area) {
     area.innerHTML = `<div style="color:#888;font-size:13px">Configuring ${esc(intg?.name || id)}…</div>`;
+    area.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
   let res;
   try {
