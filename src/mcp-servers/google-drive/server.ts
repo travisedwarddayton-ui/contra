@@ -50,6 +50,48 @@ function driveClient() {
   return google.drive({ version: 'v3', auth });
 }
 
+/**
+ * Translate Google API errors into something the LLM can do something
+ * useful with. The most common one users hit is the 403 "API not enabled"
+ * — Google's error body includes the project-specific enablement URL,
+ * which we surface as a structured field so the LLM (and the user) get
+ * a clickable next step instead of "an error occurred".
+ *
+ * We always return a normal MCP content response (rather than throwing)
+ * because Anthropic tool errors get wrapped into opaque text — a clean
+ * structured payload reads much better.
+ */
+function googleApiErrorToMcpContent(err: any): { content: Array<{ type: 'text'; text: string }> } {
+  const status = err?.status ?? err?.code ?? err?.response?.status;
+  const msg    = String(err?.message ?? err?.response?.data?.error?.message ?? err);
+  // Google embeds the per-project enablement URL in the error message:
+  //   "Google Drive API has not been used in project 12345 before or
+  //    it is disabled. Enable it by visiting
+  //    https://console.developers.google.com/apis/api/drive.googleapis.com/overview?project=12345"
+  const enableMatch = msg.match(/https:\/\/console\.[^\s)]+/);
+  const enableUrl   = enableMatch ? enableMatch[0] : null;
+
+  if (status === 403 && /has not been used|is disabled|API has not been enabled/i.test(msg)) {
+    return { content: [{ type: 'text', text: JSON.stringify({
+      error:    'drive_api_not_enabled',
+      message:  'Google Drive API is not enabled in this Google Cloud project. The OAuth token has the drive.readonly scope but the API itself needs a one-time enable.',
+      enableUrl,
+      next:     'Visit the enableUrl, click Enable, wait ~30 seconds, then retry. No re-OAuth needed.',
+    }, null, 2) }] };
+  }
+  if (status === 401 || /invalid_grant|expired/i.test(msg)) {
+    return { content: [{ type: 'text', text: JSON.stringify({
+      error:   'token_expired_or_revoked',
+      message: 'The Google access token is invalid or revoked. Reconnect the Google account in Contra.',
+    }, null, 2) }] };
+  }
+  return { content: [{ type: 'text', text: JSON.stringify({
+    error:   'drive_api_error',
+    status,
+    message: msg.slice(0, 500),
+  }, null, 2) }] };
+}
+
 const server = new McpServer({
   name: 'mcp-google-drive',
   version: '0.1.0',
@@ -71,16 +113,18 @@ server.registerTool(
     },
   },
   async ({ limit, orderBy, folderId }) => {
-    const drive = driveClient();
-    const q: string[] = ['trashed = false'];
-    if (folderId) q.push(`'${folderId}' in parents`);
-    const r = await drive.files.list({
-      q:        q.join(' and '),
-      pageSize: limit ?? 25,
-      orderBy:  orderBy ?? 'modifiedTime desc',
-      fields:   'files(id,name,mimeType,size,modifiedTime,createdTime,owners,webViewLink,iconLink,parents)',
-    });
-    return { content: [{ type: 'text', text: JSON.stringify(r.data.files ?? []) }] };
+    try {
+      const drive = driveClient();
+      const q: string[] = ['trashed = false'];
+      if (folderId) q.push(`'${folderId}' in parents`);
+      const r = await drive.files.list({
+        q:        q.join(' and '),
+        pageSize: limit ?? 25,
+        orderBy:  orderBy ?? 'modifiedTime desc',
+        fields:   'files(id,name,mimeType,size,modifiedTime,createdTime,owners,webViewLink,iconLink,parents)',
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(r.data.files ?? []) }] };
+    } catch (err) { return googleApiErrorToMcpContent(err); }
   },
 );
 
@@ -103,14 +147,16 @@ server.registerTool(
     },
   },
   async ({ query, limit }) => {
-    const drive = driveClient();
-    const r = await drive.files.list({
-      q:        query,
-      pageSize: limit ?? 25,
-      orderBy:  'modifiedTime desc',
-      fields:   'files(id,name,mimeType,size,modifiedTime,createdTime,owners,webViewLink,iconLink,parents)',
-    });
-    return { content: [{ type: 'text', text: JSON.stringify(r.data.files ?? []) }] };
+    try {
+      const drive = driveClient();
+      const r = await drive.files.list({
+        q:        query,
+        pageSize: limit ?? 25,
+        orderBy:  'modifiedTime desc',
+        fields:   'files(id,name,mimeType,size,modifiedTime,createdTime,owners,webViewLink,iconLink,parents)',
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(r.data.files ?? []) }] };
+    } catch (err) { return googleApiErrorToMcpContent(err); }
   },
 );
 
@@ -126,12 +172,14 @@ server.registerTool(
     },
   },
   async ({ fileId }) => {
-    const drive = driveClient();
-    const r = await drive.files.get({
-      fileId,
-      fields: 'id,name,mimeType,size,modifiedTime,createdTime,owners,webViewLink,iconLink,parents,description',
-    });
-    return { content: [{ type: 'text', text: JSON.stringify(r.data) }] };
+    try {
+      const drive = driveClient();
+      const r = await drive.files.get({
+        fileId,
+        fields: 'id,name,mimeType,size,modifiedTime,createdTime,owners,webViewLink,iconLink,parents,description',
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(r.data) }] };
+    } catch (err) { return googleApiErrorToMcpContent(err); }
   },
 );
 
@@ -152,6 +200,7 @@ server.registerTool(
     },
   },
   async ({ fileId }) => {
+   try {
     const drive = driveClient();
     const meta = await drive.files.get({ fileId, fields: 'id,name,mimeType,webViewLink,size' });
     const mime = String(meta.data.mimeType ?? '');
@@ -189,6 +238,7 @@ server.registerTool(
       webViewLink:  meta.data.webViewLink,
       note:         'Binary file — content not exported. Use the link to view, or search_files for text alternatives.',
     }) }] };
+   } catch (err) { return googleApiErrorToMcpContent(err); }
   },
 );
 
