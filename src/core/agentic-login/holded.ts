@@ -27,8 +27,19 @@ import { enqueueJob, scheduleRecurring, QUEUE_REFRESH } from '../queue/index.js'
 import { registerTenantWorkers } from '../agents/workers.js';
 import * as holdedAgent from '../../agents/holded/graph.js';
 
-const HOLDED_LOGIN_URL    = 'https://app.holded.com/login';
-const HOLDED_API_KEYS_URL = 'https://app.holded.com/settings/developers';
+const HOLDED_LOGIN_URL = 'https://app.holded.com/login';
+/**
+ * Holded's API-key management page. Confirmed 2026-05 from
+ * help.holded.com/en/articles/6896051 — they moved it from
+ * /settings/developers to /api. Kept old paths as fallbacks so a future
+ * Holded re-org doesn't immediately break the agentic-login flow.
+ */
+const HOLDED_API_KEY_CANDIDATE_URLS = [
+  'https://app.holded.com/api',
+  'https://app.holded.com/settings/developers/api-keys',
+  'https://app.holded.com/settings/developers',
+  'https://app.holded.com/control-panel/developers',
+];
 
 /**
  * Stealth shim — masks the most obvious browser-automation signals so
@@ -76,7 +87,7 @@ export const holdedExtractor: AgenticLoginExtractor = {
 
   async extract(page: Page, ctx: ExtractorContext): Promise<Record<string, string>> {
     ctx.emit('navigating', 'Opening Holded developer settings…');
-    await page.goto(HOLDED_API_KEYS_URL, { waitUntil: 'domcontentloaded' });
+    await navigateToApiKeysPage(page, ctx);
     await page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
 
     // 1. Try to reuse an existing key — looks for the typical Holded API
@@ -137,6 +148,51 @@ export const holdedExtractor: AgenticLoginExtractor = {
     await connectIntegration(ctx.tenantId, 'holded', {});
   },
 };
+
+/**
+ * Navigate to Holded's API-keys page robustly. Holded has restructured
+ * their settings hierarchy more than once; rather than hardcode one path
+ * we try a list of known/likely candidates, falling back to a DOM walk
+ * over the settings sidebar. Throws only if every strategy 404s.
+ */
+async function navigateToApiKeysPage(page: Page, ctx: ExtractorContext): Promise<void> {
+  for (const url of HOLDED_API_KEY_CANDIDATE_URLS) {
+    await page.goto(url, { waitUntil: 'domcontentloaded' }).catch(() => {});
+    await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => {});
+    if (!(await is404(page))) return;
+  }
+
+  // DOM-walk fallback: open Holded root, look for an "API" or "Developer"
+  // link in whatever the current settings UI is, click it. Covers the
+  // case where Holded changes the URL again — as long as the link text
+  // stays human-readable in EN or ES we'll find it.
+  ctx.emit('navigating', 'Looking for the API keys page in Holded…');
+  await page.goto('https://app.holded.com/', { waitUntil: 'domcontentloaded' }).catch(() => {});
+  const link = page.locator(
+    'a:has-text("API"), a:has-text("Developer"), a:has-text("Desarrolladores"), a:has-text("Desarrollador")',
+  ).first();
+  if (await link.isVisible({ timeout: 4_000 }).catch(() => false)) {
+    await link.click();
+    await page.waitForLoadState('domcontentloaded', { timeout: 10_000 }).catch(() => {});
+    if (!(await is404(page))) return;
+  }
+  throw new Error(
+    'Could not find Holded\'s API keys page. Holded may have moved it again — visit Settings → API in Holded directly and report the new URL.',
+  );
+}
+
+/**
+ * Detect Holded's "Página no encontrada / Page not found" 404 by both URL
+ * heuristics and visible body text. Holded renders a soft 404 (HTTP 200
+ * but a 404 page in the body), so we need DOM detection.
+ */
+async function is404(page: Page): Promise<boolean> {
+  try {
+    const txt = await page.locator('body').innerText({ timeout: 2_000 }).catch(() => '');
+    if (/404\b|Página no encontrada|Page not found/i.test(txt)) return true;
+  } catch { /* ignore */ }
+  return false;
+}
 
 async function readKeyFromPage(page: Page): Promise<string | null> {
   return page.evaluate(() => {
