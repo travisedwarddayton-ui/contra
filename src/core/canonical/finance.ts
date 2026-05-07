@@ -7,7 +7,7 @@
  * FK:       transactionId, accountId — same values in both stores
  */
 
-export type FinanceSource = 'r365' | 'quickbooks' | 'xero';
+export type FinanceSource = 'r365' | 'quickbooks' | 'xero' | 'holded';
 
 // ── Account ───────────────────────────────────────────────────────────────────
 

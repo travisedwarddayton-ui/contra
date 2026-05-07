@@ -6,14 +6,17 @@
  * Runs in the background (fire-and-forget from the HTTP request).
  */
 
-import { syncGmail }           from './connectors/gmail/index.js';
-import { syncOutlook }         from './connectors/outlook/index.js';
-import { syncToast }           from './connectors/toast/index.js';
+// gmail legacy connector retired in Phase 3 — gmail-agent + mcp-gmail own sync via BullMQ.
+// Note: core/auth.ts still calls syncIntegrationBackground('gmail') after Google OAuth
+// at sign-in; the dispatcher below treats 'gmail' as a no-op now (the agent's
+// scheduled refresh will pull recent messages within 15 min of connect).
+// outlook legacy connector retired in Phase 3a — outlook-agent + mcp-outlook own sync via BullMQ.
+// toast legacy connector retired in Phase 3c — toast-agent + mcp-toast own sync via BullMQ.
 import { syncR365 }            from './connectors/r365/index.js';
-import { syncHolded }          from './connectors/holded/index.js';
-import { syncStripe }          from './connectors/stripe/index.js';
+// holded legacy connector retired in Phase 2 — holded-agent + mcp-holded own sync via BullMQ.
+// stripe legacy connector retired in Phase 1 — stripe-agent owns sync via BullMQ refresh queue.
+// google_calendar legacy connector retired in Phase 3d — gcal-agent + mcp-google-calendar own sync via BullMQ.
 import { syncTheFork }         from './connectors/thefork/index.js';
-import { syncGoogleCalendar }  from './connectors/google-calendar/index.js';
 import { syncGoogleDrive }     from './connectors/google-drive/index.js';
 import { syncGoogleBusiness }  from './connectors/google-business/index.js';
 
@@ -27,7 +30,8 @@ export interface SyncResult {
  * Dispatch initial sync for a freshly connected integration.
  *
  * @param tenantId      Tenant whose graph to populate
- * @param integrationId Integration slug: 'gmail' | 'outlook' | 'toast' | 'r365'
+ * @param integrationId Integration slug: 'r365' | 'thefork' | 'google_drive' | 'google_business'
+ *                      (agent-backed: 'gmail' | 'outlook' | 'toast' | 'holded' | 'stripe' | 'google_calendar' — no-ops here)
  * @param accountId     For email integrations — the EmailAccount UUID
  */
 export async function syncIntegration(
@@ -42,25 +46,19 @@ export async function syncIntegration(
   try {
     switch (integrationId) {
       case 'gmail': {
-        if (!accountId) throw new Error('accountId required for gmail sync');
-        const r = await syncGmail(tenantId, accountId);
-        result.written  = r.written;
-        result.embedded = r.embedded;
+        // No-op — gmail-agent (rev-4) owns sync via BullMQ refresh queue.
+        // Sign-in triggers it via the new connect flow; existing legacy
+        // path is retained only as a soft-fallback.
         break;
       }
 
       case 'outlook': {
-        if (!accountId) throw new Error('accountId required for outlook sync');
-        const r = await syncOutlook(tenantId, accountId);
-        result.written  = r.written;
-        result.embedded = r.embedded;
+        // No-op — outlook-agent (rev-4) owns sync via BullMQ refresh queue.
         break;
       }
 
       case 'toast': {
-        const r = await syncToast(tenantId);
-        result.written  = r.written;
-        result.embedded = r.embedded;
+        // No-op — toast-agent (rev-4) owns sync via BullMQ refresh queue.
         break;
       }
 
@@ -72,16 +70,14 @@ export async function syncIntegration(
       }
 
       case 'holded': {
-        const r = await syncHolded(tenantId);
-        result.written  = r.written;
-        result.embedded = r.embedded;
+        // No-op — holded-agent (rev-4) owns its own sync via BullMQ refresh queue.
         break;
       }
 
       case 'stripe': {
-        const r = await syncStripe(tenantId);
-        result.written  = r.written;
-        result.embedded = r.embedded;
+        // No-op in this dispatcher — stripe-agent (rev-4) owns its own sync via
+        // BullMQ refresh queue scheduled at connect time. See server.ts
+        // POST /api/integrations/stripe/connect and core/agents/workers.ts.
         break;
       }
 
@@ -93,9 +89,7 @@ export async function syncIntegration(
       }
 
       case 'google_calendar': {
-        const r = await syncGoogleCalendar(tenantId);
-        result.written  = r.written;
-        result.embedded = r.embedded;
+        // No-op — gcal-agent (rev-4) owns sync via BullMQ refresh queue.
         break;
       }
 

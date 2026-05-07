@@ -18,7 +18,7 @@ import {
   AddressConflictError,
 } from './core/auth.js';
 import { getCredentialSchema, getGenericApiKeySchema, getCredentialFields } from './integrations/credential-schemas.js';
-import { saveCredentials, deleteCredentials } from './core/integration-credentials.js';
+import { saveCredentials, loadCredentials, deleteCredentials } from './core/integration-credentials.js';
 import { INTEGRATION_CATALOG } from './integrations/registry.js';
 import {
   listAccountsByTenant,
@@ -27,7 +27,35 @@ import {
   emailCountsByAccount,
 } from './core/email-accounts.js';
 import { requireAuth, requireAuthApi } from './core/middleware.js';
-import { getTenant, setOnboardingStatus, updateOrgProfile } from './core/tenant.js';
+import { getTenant, setOnboardingStatus, updateOrgProfile, ensureAllTenantsInitialized } from './core/tenant.js';
+import { tenantIdFromSession } from './core/types/branded.js';
+import * as stripeAgent  from './agents/stripe/graph.js';
+import * as holdedAgent  from './agents/holded/graph.js';
+import * as gmailAgent   from './agents/gmail/graph.js';
+import * as outlookAgent from './agents/outlook/graph.js';
+import * as toastAgent   from './agents/toast/graph.js';
+import * as gcalAgent    from './agents/google-calendar/graph.js';
+import {
+  enqueueJob,
+  scheduleRecurring,
+  drainQueueForTenant,
+  QUEUE_REFRESH,
+} from './core/queue/index.js';
+import { registerTenantWorkers, bootstrapAllTenantWorkers } from './core/agents/workers.js';
+import { personsCol } from './core/db/mongo.js';
+import {
+  exchangeCode as exchangeOAuthCode,
+  persistOAuthToken,
+  type PendingOAuthSession as PendingMcpOAuthSession,
+} from './core/agents/oauth-bridge.js';
+import {
+  resolveTenantForChannel,
+  bindTenantChannel,
+  unbindTenantChannel,
+  listTenantChannels,
+  type ContraInboundMessage,
+  type ChannelKind,
+} from './core/channels/openclaw-bridge.js';
 import {
   getMarketplaceView,
   markConnected,
@@ -81,7 +109,12 @@ app.use(
     store: sessionStore,
     cookie: {
       httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
+      // Secure cookies require HTTPS. Default to production-mode behaviour, but
+      // allow an explicit override (COOKIE_SECURE=false) for local Docker over
+      // plain http://localhost where NODE_ENV=production is otherwise correct.
+      secure: process.env.COOKIE_SECURE !== undefined
+        ? process.env.COOKIE_SECURE === 'true'
+        : process.env.NODE_ENV === 'production',
       maxAge: 1000 * 60 * 60 * 24 * 7, // 7 days
     },
   }),
@@ -335,6 +368,379 @@ app.get('/api/integrations/:id/guidance', requireAuthApi, (req, res) => {
   });
 });
 
+/**
+ * Holded digital-cert attach endpoint — inline second step of the Holded
+ * wizard. POST `{ pfxBase64, passphrase }` to attach; POST `{ skip: true }`
+ * (or hit the URL with `?skip=1`) to close out without uploading.
+ *
+ * The cert unlocks Spanish AEAT / Verifactu / DEHU operations down the line.
+ * Today it's used by the cert_status mcp-holded tool. The endpoint is also
+ * usable post-connect (re-attach / rotate cert) — same wizard contract.
+ *
+ * Payload-size note: the json parser here uses a 1mb limit (PKCS#12 bundles
+ * are typically 3-13KB; bumped headroom is for the base64 + passphrase form).
+ */
+app.post(
+  '/api/integrations/holded/cert',
+  requireAuthApi,
+  express.json({ limit: '1mb' }),
+  async (req, res) => {
+    const tenantId = tenantIdFromSession(req);
+    const skip = req.query.skip === '1' || (req.body as any)?.skip === true;
+
+    if (skip) {
+      return res.json({ status: 'skipped' });
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const pfxBase64  = typeof body.pfxBase64  === 'string' ? body.pfxBase64.trim()  : '';
+    const passphrase = typeof body.passphrase === 'string' ? body.passphrase        : '';
+    if (!pfxBase64 || !passphrase) {
+      return res.status(400).json({ status: 'error', message: 'pfxBase64 and passphrase are required (or POST { skip: true } to skip).' });
+    }
+
+    // Need the apiKey to re-render mcporter.json with both api-key + cert env.
+    const creds = await loadCredentials(tenantId, 'holded');
+    if (!creds?.apiKey) {
+      return res.status(409).json({ status: 'error', message: 'Holded must be connected (with API key) before attaching a cert.' });
+    }
+
+    try {
+      const r = await holdedAgent.invokeAttachCert(tenantId, creds.apiKey, pfxBase64, passphrase);
+      if (r.status === 'error') return res.status(400).json(r);
+      return res.json(r);
+    } catch (err: any) {
+      console.error('[api/integrations/holded/cert]', err.message);
+      return res.status(500).json({ status: 'error', message: err.message || 'Cert attach failed' });
+    }
+  },
+);
+
+/**
+ * Holded digital-cert clear endpoint — removes the stored cert without
+ * disconnecting Holded. The mcporter.json is re-rendered with API-key-only
+ * env so the next mcp-holded spawn no longer carries cert env vars.
+ */
+app.delete('/api/integrations/holded/cert', requireAuthApi, async (req, res) => {
+  const tenantId = tenantIdFromSession(req);
+  const creds = await loadCredentials(tenantId, 'holded');
+  if (!creds?.apiKey) {
+    return res.status(409).json({ status: 'error', message: 'Holded is not connected.' });
+  }
+  try {
+    const r = await holdedAgent.invokeClearCert(tenantId, creds.apiKey);
+    return res.json(r);
+  } catch (err: any) {
+    console.error('[api/integrations/holded/cert DELETE]', err.message);
+    return res.status(500).json({ status: 'error', message: err.message || 'Cert clear failed' });
+  }
+});
+
+/**
+ * Unified connect endpoint for agent-backed integrations (rev-4).
+ *
+ * Routes the request to the integration agent's `invokeConnect` graph.
+ * The graph:
+ *   - registers the MCP server in /var/contra/tenants/<id>/mcporter.json
+ *   - probes the tools list (auto-authorizing where possible)
+ *   - returns either { status:'connected', tools:[...] } or { status:'oauth-required', authUrl }
+ * On success, schedules the recurring refresh job and registers tenant workers.
+ */
+app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
+  const { id } = req.params;
+  const tenantId = tenantIdFromSession(req);
+
+  // ---- Outlook (leverages existing tenant Microsoft OAuth) ---------------
+  if (id === 'outlook') {
+    try {
+      const result = await outlookAgent.invokeConnect(tenantId);
+      if (result.status === 'connected') {
+        registerTenantWorkers(tenantId);
+        await scheduleRecurring(
+          tenantId,
+          QUEUE_REFRESH,
+          { tenantId, agentId: outlookAgent.OUTLOOK_AGENT_ID, workflow: 'refresh', integrationId: 'outlook' },
+          { every: 15 * 60 * 1000 },
+          `tenant:${tenantId}:outlook:refresh`,
+        );
+        await enqueueJob(tenantId, QUEUE_REFRESH, {
+          tenantId, agentId: outlookAgent.OUTLOOK_AGENT_ID, workflow: 'refresh', integrationId: 'outlook',
+        });
+        await markConnected(tenantId, 'outlook', {});
+      }
+      return res.json(result);
+    } catch (err: any) {
+      console.error(`[api/integrations/outlook/connect]`, err.message);
+      return res.status(500).json({ error: err.message || 'Connect failed' });
+    }
+  }
+
+  // ---- Google Calendar (leverages existing tenant Google OAuth) -----------
+  if (id === 'google_calendar') {
+    try {
+      const result = await gcalAgent.invokeConnect(tenantId);
+      if (result.status === 'connected') {
+        registerTenantWorkers(tenantId);
+        await scheduleRecurring(
+          tenantId,
+          QUEUE_REFRESH,
+          { tenantId, agentId: gcalAgent.GCAL_AGENT_ID, workflow: 'refresh', integrationId: 'google_calendar' },
+          { every: 15 * 60 * 1000 },
+          `tenant:${tenantId}:google_calendar:refresh`,
+        );
+        await enqueueJob(tenantId, QUEUE_REFRESH, {
+          tenantId, agentId: gcalAgent.GCAL_AGENT_ID, workflow: 'refresh', integrationId: 'google_calendar',
+        });
+        await markConnected(tenantId, 'google_calendar', {});
+      }
+      return res.json(result);
+    } catch (err: any) {
+      console.error(`[api/integrations/google_calendar/connect]`, err.message);
+      return res.status(500).json({ error: err.message || 'Connect failed' });
+    }
+  }
+
+  // ---- Gmail (leverages existing tenant Google OAuth) ---------------------
+  if (id === 'gmail') {
+    try {
+      const result = await gmailAgent.invokeConnect(tenantId);
+      if (result.status === 'connected') {
+        registerTenantWorkers(tenantId);
+        await scheduleRecurring(
+          tenantId,
+          QUEUE_REFRESH,
+          { tenantId, agentId: gmailAgent.GMAIL_AGENT_ID, workflow: 'refresh', integrationId: 'gmail' },
+          { every: 15 * 60 * 1000 },
+          `tenant:${tenantId}:gmail:refresh`,
+        );
+        await enqueueJob(tenantId, QUEUE_REFRESH, {
+          tenantId, agentId: gmailAgent.GMAIL_AGENT_ID, workflow: 'refresh', integrationId: 'gmail',
+        });
+        await markConnected(tenantId, 'gmail', {});
+      }
+      return res.json(result);
+    } catch (err: any) {
+      console.error(`[api/integrations/gmail/connect]`, err.message);
+      return res.status(500).json({ error: err.message || 'Connect failed' });
+    }
+  }
+
+  // ---- Holded (apikey path) -----------------------------------------------
+  if (id === 'holded') {
+    const apiKey = typeof (req.body as any)?.apiKey === 'string'
+      ? (req.body as any).apiKey.trim()
+      : '';
+    if (!apiKey) {
+      // First call: surface the apikey-required form. The wizard re-POSTs
+      // with apiKey filled.
+      return res.json({
+        status: 'apikey-required',
+        reason: 'Holded uses API-key auth. Get one from Holded → Control Panel → Developers → Create API key with read scopes.',
+        fields: [{ key: 'apiKey', label: 'Holded API Key', helpText: 'Read scopes on invoicing endpoints.' }],
+      });
+    }
+    try {
+      const result = await holdedAgent.invokeConnect(tenantId, apiKey);
+      if (result.status === 'connected') {
+        // Persist apiKey now so the inline cert step can re-render the
+        // mcporter env block on attach without re-asking for it.
+        await saveCredentials(tenantId, 'holded', { apiKey });
+        registerTenantWorkers(tenantId);
+        await scheduleRecurring(
+          tenantId,
+          QUEUE_REFRESH,
+          { tenantId, agentId: holdedAgent.HOLDED_AGENT_ID, workflow: 'refresh', integrationId: 'holded' },
+          { every: 15 * 60 * 1000 },
+          `tenant:${tenantId}:holded:refresh`,
+        );
+        await enqueueJob(tenantId, QUEUE_REFRESH, {
+          tenantId, agentId: holdedAgent.HOLDED_AGENT_ID, workflow: 'refresh', integrationId: 'holded',
+        });
+        await markConnected(tenantId, 'holded', {});
+        // Inline second step: prompt for an OPTIONAL Spanish digital cert.
+        // The wizard renders certPrompt as a follow-on form. Skipping leaves
+        // Holded connected for API-key-only operations.
+        return res.json({
+          ...result,
+          certPrompt: {
+            optional:    true,
+            postPath:    '/api/integrations/holded/cert',
+            heading:     'Optional: digital certificate',
+            description: 'Upload your Spanish digital certificate (FNMT-RCM .p12 / .pfx) to unlock Verifactu invoice signing, AEAT modelo filings, and DEHU notifications. Skip if you don\'t have one yet — Holded stays connected either way.',
+            fields: [
+              { key: 'pfxBase64',  label: 'Certificate file (.p12 / .pfx)', type: 'file',     accept: '.p12,.pfx', required: true, encoding: 'base64' },
+              { key: 'passphrase', label: 'Certificate passphrase',         type: 'password',                       required: true },
+            ],
+            skipPath: '/api/integrations/holded/cert?skip=1',
+          },
+        });
+      }
+      return res.json(result);
+    } catch (err: any) {
+      console.error(`[api/integrations/holded/connect]`, err.message);
+      return res.status(500).json({ error: err.message || 'Connect failed' });
+    }
+  }
+
+  // ---- Toast (apikey path: clientId + clientSecret + restaurantGuid) ------
+  if (id === 'toast') {
+    const body         = (req.body ?? {}) as Record<string, unknown>;
+    const clientId       = typeof body.clientId       === 'string' ? body.clientId.trim()       : '';
+    const clientSecret   = typeof body.clientSecret   === 'string' ? body.clientSecret.trim()   : '';
+    const restaurantGuid = typeof body.restaurantGuid === 'string' ? body.restaurantGuid.trim() : '';
+    if (!clientId || !clientSecret || !restaurantGuid) {
+      return res.json({
+        status: 'apikey-required',
+        reason: 'Toast uses a machine-client OAuth (clientId + clientSecret) and a restaurant GUID. ' +
+                'Get them from Toast → Toast Web → Integrations → API access.',
+        fields: [
+          { key: 'clientId',       label: 'Toast Client ID',       helpText: 'TOAST_CLIENT_ID — issued by Toast.' },
+          { key: 'clientSecret',   label: 'Toast Client Secret',   helpText: 'TOAST_CLIENT_SECRET — keep secret.', secret: true },
+          { key: 'restaurantGuid', label: 'Toast Restaurant GUID', helpText: 'Your specific restaurant location GUID.' },
+        ],
+      });
+    }
+    try {
+      const result = await toastAgent.invokeConnect(tenantId, { clientId, clientSecret, restaurantGuid });
+      if (result.status === 'connected') {
+        registerTenantWorkers(tenantId);
+        await scheduleRecurring(
+          tenantId,
+          QUEUE_REFRESH,
+          { tenantId, agentId: toastAgent.TOAST_AGENT_ID, workflow: 'refresh', integrationId: 'toast' },
+          { every: 15 * 60 * 1000 },
+          `tenant:${tenantId}:toast:refresh`,
+        );
+        await enqueueJob(tenantId, QUEUE_REFRESH, {
+          tenantId, agentId: toastAgent.TOAST_AGENT_ID, workflow: 'refresh', integrationId: 'toast',
+        });
+        await markConnected(tenantId, 'toast', {});
+      }
+      return res.json(result);
+    } catch (err: any) {
+      console.error(`[api/integrations/toast/connect]`, err.message);
+      return res.status(500).json({ error: err.message || 'Connect failed' });
+    }
+  }
+
+  if (id !== 'stripe') {
+    return res.status(501).json({
+      error: `Agent-backed connect not yet implemented for ${id} — use /credentials or /auth for now`,
+    });
+  }
+
+  try {
+    const redirectUri = `${process.env.BASE_URL || `http://localhost:${PORT}`}/api/integrations/stripe/oauth/callback`;
+    const { result, pendingOAuth } = await stripeAgent.invokeConnect(tenantId, redirectUri);
+
+    // Persist pendingOAuth in the express-session so the callback handler
+    // can finish the dance. Ephemeral — single-use; cleared on completion.
+    if (pendingOAuth) {
+      (req.session as any).pendingMcpOAuth = pendingOAuth;
+    }
+
+    if (result.status === 'connected') {
+      // Bring the tenant's queue workers online + schedule recurring refresh
+      registerTenantWorkers(tenantId);
+      await scheduleRecurring(
+        tenantId,
+        QUEUE_REFRESH,
+        {
+          tenantId,
+          agentId:       stripeAgent.STRIPE_AGENT_ID,
+          workflow:      'refresh',
+          integrationId: 'stripe',
+        },
+        { every: 15 * 60 * 1000 },                                  // every 15 min
+        `tenant:${tenantId}:stripe:refresh`,
+      );
+      // Kick off an immediate one-shot refresh so the user sees data ASAP
+      await enqueueJob(tenantId, QUEUE_REFRESH, {
+        tenantId,
+        agentId:       stripeAgent.STRIPE_AGENT_ID,
+        workflow:      'refresh',
+        integrationId: 'stripe',
+      });
+      await markConnected(tenantId, 'stripe', {});
+    }
+
+    res.json(result);
+  } catch (err: any) {
+    console.error(`[api/integrations/${id}/connect]`, err.message);
+    res.status(500).json({ error: err.message || 'Connect failed' });
+  }
+});
+
+/**
+ * OAuth 2.1 callback bridge for MCP-server-backed integrations.
+ * mcp.stripe.com (and other MCP servers) redirect here after the user
+ * completes their OAuth flow. We exchange the code for a token, persist
+ * it in the tenant's mcporter.json, schedule the refresh, and bounce
+ * the user back to the dashboard.
+ */
+app.get('/api/integrations/:id/oauth/callback', requireAuth, async (req, res) => {
+  const { id } = req.params;
+  const tenantId = tenantIdFromSession(req);
+  const { code, state, error } = req.query as Record<string, string>;
+  const pending = (req.session as any).pendingMcpOAuth as PendingMcpOAuthSession | undefined;
+
+  if (error) {
+    console.warn(`[oauth/callback ${id}] provider returned error: ${error}`);
+    return res.redirect(`/dashboard.html?integrations=oauth_error&id=${id}`);
+  }
+  if (!code || !state || !pending) {
+    return res.redirect(`/dashboard.html?integrations=oauth_state_lost&id=${id}`);
+  }
+  if (pending.state !== state) {
+    return res.redirect(`/dashboard.html?integrations=oauth_state_mismatch&id=${id}`);
+  }
+  if (pending.tenantId !== tenantId) {
+    return res.redirect(`/dashboard.html?integrations=oauth_tenant_mismatch&id=${id}`);
+  }
+  if (pending.expiresAt < Date.now()) {
+    delete (req.session as any).pendingMcpOAuth;
+    return res.redirect(`/dashboard.html?integrations=oauth_expired&id=${id}`);
+  }
+
+  try {
+    const token = await exchangeOAuthCode({
+      tokenEndpoint: pending.tokenEndpoint,
+      clientId:      pending.clientId,
+      clientSecret:  pending.clientSecret,
+      code,
+      redirectUri:   pending.redirectUri,
+      codeVerifier:  pending.codeVerifier,
+    });
+    await persistOAuthToken({
+      tenantId,
+      serverName: pending.serverName,
+      serverUrl:  pending.serverUrl,
+      token,
+      clientId:   pending.clientId,
+    });
+
+    // Mark connected + start the refresh schedule
+    registerTenantWorkers(tenantId);
+    await markConnected(tenantId, id, {});
+    await scheduleRecurring(
+      tenantId,
+      QUEUE_REFRESH,
+      { tenantId, agentId: stripeAgent.STRIPE_AGENT_ID, workflow: 'refresh', integrationId: id },
+      { every: 15 * 60 * 1000 },
+      `tenant:${tenantId}:${id}:refresh`,
+    );
+    await enqueueJob(tenantId, QUEUE_REFRESH, {
+      tenantId, agentId: stripeAgent.STRIPE_AGENT_ID, workflow: 'refresh', integrationId: id,
+    });
+
+    delete (req.session as any).pendingMcpOAuth;
+    return res.redirect(`/dashboard.html?integrations=connected&id=${id}`);
+  } catch (err: any) {
+    console.error(`[oauth/callback ${id}]`, err.message);
+    return res.redirect(`/dashboard.html?integrations=oauth_failed&id=${id}`);
+  }
+});
+
 app.post('/api/integrations/:id/credentials', requireAuthApi, async (req, res) => {
   const { id } = req.params;
   const { tenantId } = req.session.user!;
@@ -382,6 +788,27 @@ app.delete('/api/integrations/:id', requireAuthApi, async (req, res) => {
   const { tenantId } = req.session.user!;
 
   try {
+    // Agent-backed integrations: drain BullMQ refresh + remove MCP server entry.
+    const branded = tenantIdFromSession(req);
+    if (id === 'stripe') {
+      await drainQueueForTenant(branded, QUEUE_REFRESH, (p) => p.integrationId === 'stripe');
+      await stripeAgent.invokeDisconnect(branded);
+    } else if (id === 'holded') {
+      await drainQueueForTenant(branded, QUEUE_REFRESH, (p) => p.integrationId === 'holded');
+      await holdedAgent.invokeDisconnect(branded);
+    } else if (id === 'gmail') {
+      await drainQueueForTenant(branded, QUEUE_REFRESH, (p) => p.integrationId === 'gmail');
+      await gmailAgent.invokeDisconnect(branded);
+    } else if (id === 'outlook') {
+      await drainQueueForTenant(branded, QUEUE_REFRESH, (p) => p.integrationId === 'outlook');
+      await outlookAgent.invokeDisconnect(branded);
+    } else if (id === 'toast') {
+      await drainQueueForTenant(branded, QUEUE_REFRESH, (p) => p.integrationId === 'toast');
+      await toastAgent.invokeDisconnect(branded);
+    } else if (id === 'google_calendar') {
+      await drainQueueForTenant(branded, QUEUE_REFRESH, (p) => p.integrationId === 'google_calendar');
+      await gcalAgent.invokeDisconnect(branded);
+    }
     // Delete encrypted credentials if any, then drop the integration record
     await deleteCredentials(tenantId, id);
     await markDisconnected(tenantId, id);
@@ -569,8 +996,15 @@ app.post('/api/emails/:messageId/reply', requireAuthApi, async (req, res) => {
     if (!email) return res.status(404).json({ error: 'Email not found' });
 
     if (email.source === 'gmail') {
-      const { sendGmailReply } = await import('./integrations/connectors/gmail/index.js');
-      const result = await sendGmailReply(tenantId, email.accountId as string, email.messageId as string, body.trim());
+      // Phase 3: gmail-agent owns the reply path via the mcp-gmail server's send_reply tool.
+      const branded = tenantIdFromSession(req);
+      const result = await gmailAgent.invokeSendReply(branded, String(email.messageId), body.trim());
+      return res.json({ ok: true, sentMessageId: result.sentMessageId, threadId: result.threadId });
+    }
+    if (email.source === 'outlook') {
+      // Phase 3a: outlook-agent owns the reply path via mcp-outlook's send_reply tool.
+      const branded = tenantIdFromSession(req);
+      const result = await outlookAgent.invokeSendReply(branded, String(email.messageId), body.trim());
       return res.json({ ok: true, sentMessageId: result.sentMessageId, threadId: result.threadId });
     }
 
@@ -661,12 +1095,101 @@ process.on('unhandledRejection', (reason: any) => {
 });
 
 // ---------------------------------------------------------------------------
+// OpenClaw channel bridge — inbound webhook + tenant-channel binding API
+// ---------------------------------------------------------------------------
+
+/**
+ * Inbound webhook. OpenClaw's `contra-bridge` stub agent posts every channel
+ * message to this endpoint. Resolves tenantId from (channel, channelAccount),
+ * then dispatches to the right agent. For Phase 2.5 the dispatch is minimal:
+ * we acknowledge receipt and log; full conversational routing comes in Phase 3
+ * when domain agents acquire chat surfaces.
+ *
+ * Auth: webhook is gated by a shared secret (`OPENCLAW_INBOUND_SECRET`)
+ * passed in the `x-contra-bridge-secret` header. If unset, route 503s
+ * (deliberately closed by default).
+ */
+app.post('/api/channels/inbound', async (req, res) => {
+  const expected = process.env.OPENCLAW_INBOUND_SECRET;
+  if (!expected) {
+    return res.status(503).json({ error: 'Inbound channel webhook not configured (set OPENCLAW_INBOUND_SECRET).' });
+  }
+  if (req.header('x-contra-bridge-secret') !== expected) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  const msg = req.body as ContraInboundMessage;
+  if (!msg?.channel || !msg?.channelAccount || !msg?.body) {
+    return res.status(400).json({ error: 'Missing required fields: channel, channelAccount, body' });
+  }
+
+  const tenantId = await resolveTenantForChannel(msg.channel, msg.channelAccount);
+  if (!tenantId) {
+    console.warn(`[channel/inbound] No tenant bound to ${msg.channel}:${msg.channelAccount} — rejecting`);
+    return res.status(404).json({ error: 'No tenant bound to this channel address' });
+  }
+
+  // Phase 2.5: log + acknowledge. Phase 3 wires this into a channel-router
+  // LangGraph that dispatches to the right domain agent based on body content.
+  console.log(`[channel/inbound] tenant=${tenantId} channel=${msg.channel} from=${msg.fromIdentity} body=${msg.body.slice(0, 60)}`);
+  res.json({ ok: true, tenantId });
+});
+
+/**
+ * Tenant binds a channel — used by the wizard / settings UI when the tenant
+ * hooks up Slack or WhatsApp. The actual OpenClaw-side authentication
+ * (Slack OAuth, WhatsApp BSP, etc.) is OpenClaw's job; Contra only stores the
+ * resulting channelAccount → tenantId mapping.
+ */
+app.post('/api/channels/bind', requireAuthApi, async (req, res) => {
+  const tenantId = tenantIdFromSession(req);
+  const { channel, channelAccount, defaultRecipient } = (req.body ?? {}) as {
+    channel?: ChannelKind;
+    channelAccount?: string;
+    defaultRecipient?: string;
+  };
+  if (!channel || !channelAccount) {
+    return res.status(400).json({ error: 'channel and channelAccount are required' });
+  }
+  await bindTenantChannel({ tenantId, channel, channelAccount, defaultRecipient });
+  res.json({ ok: true });
+});
+
+app.post('/api/channels/unbind', requireAuthApi, async (req, res) => {
+  // tenantId implicit from session — we still verify the channel belongs to
+  // the calling tenant before unbinding (no cross-tenant unbind).
+  const tenantId = tenantIdFromSession(req);
+  const { channel, channelAccount } = (req.body ?? {}) as {
+    channel?: ChannelKind;
+    channelAccount?: string;
+  };
+  if (!channel || !channelAccount) {
+    return res.status(400).json({ error: 'channel and channelAccount are required' });
+  }
+  // Verify ownership: only unbind if this tenant owns the binding.
+  const owner = await resolveTenantForChannel(channel, channelAccount);
+  if (owner !== tenantId) {
+    return res.status(404).json({ error: 'No active binding owned by this tenant' });
+  }
+  await unbindTenantChannel(channel, channelAccount);
+  res.json({ ok: true });
+});
+
+app.get('/api/channels', requireAuthApi, async (req, res) => {
+  const tenantId = tenantIdFromSession(req);
+  const rows = await listTenantChannels(tenantId);
+  res.json(rows);
+});
+
+// ---------------------------------------------------------------------------
 // Start
 // ---------------------------------------------------------------------------
 
 async function start() {
   try {
     await ensureIndexes();
+    await ensureAllTenantsInitialized();
+    await bootstrapAllTenantWorkers(personsCol);
     console.log(`[contra] BUILD_HASH=${BUILD_HASH}`);
     app.listen(PORT, () => {
       console.log(`[contra] Listening on port ${PORT}`);

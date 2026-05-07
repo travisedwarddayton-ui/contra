@@ -104,7 +104,8 @@ export type IntegrationAuthType =
   | 'oauth2'
   | 'apikey'
   | 'credentials'
-  | 'partner';          // requires off-platform approval before connection is possible
+  | 'partner'           // requires off-platform approval before connection is possible
+  | 'agent';            // rev-4: integration is owned by a LangGraph agent (stripe-agent, etc.) — see ADR 0001
 
 export type OnboardingComplexity =
   | 'instant'           // user clicks connect and is done (OAuth + personal account)

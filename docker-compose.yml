@@ -10,10 +10,14 @@ services:
       MONGO_URI: mongodb://mongo:27017/contra
       FALKORDB_HOST: falkordb
       FALKORDB_PORT: 6379
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
     depends_on:
       mongo:
         condition: service_healthy
       falkordb:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     restart: unless-stopped
 
@@ -47,6 +51,25 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  # ── Redis (BullMQ queues, per-tenant key-prefix isolation) ────────────────
+  redis:
+    image: redis:7-alpine
+    # Host port 6380 to avoid colliding with FalkorDB on 6379. Inside the
+    # docker network, contra connects via REDIS_HOST=redis on standard 6379.
+    ports:
+      - "6380:6379"
+    volumes:
+      - redis_data:/data
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
 volumes:
   mongo_data:
   falkordb_data:
+  redis_data:

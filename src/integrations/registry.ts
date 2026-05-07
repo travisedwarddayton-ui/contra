@@ -13,7 +13,9 @@ export const INTEGRATION_CATALOG: IntegrationMeta[] = [
     name: 'Gmail',
     icon: '📧',
     description: 'Google Workspace email inbox.',
-    authType: 'oauth2',
+    // Phase 3 (ADR 0001 rev-4): connection handled by gmail-agent + self-hosted mcp-gmail.
+    // Leverages the tenant's existing Google OAuth from sign-in / add-inbox.
+    authType: 'agent',
     category: 'email',
     comingSoon: false,
     onboardingComplexity: 'instant',
@@ -25,7 +27,9 @@ export const INTEGRATION_CATALOG: IntegrationMeta[] = [
     name: 'Outlook',
     icon: '📨',
     description: 'Microsoft 365 / Exchange Online email inbox.',
-    authType: 'oauth2',
+    // Phase 3a (ADR 0001 rev-4): connection handled by outlook-agent + self-hosted mcp-outlook.
+    // Leverages the tenant's existing Microsoft OAuth from sign-in.
+    authType: 'agent',
     category: 'email',
     comingSoon: false,
     onboardingComplexity: 'instant',
@@ -39,7 +43,8 @@ export const INTEGRATION_CATALOG: IntegrationMeta[] = [
     name: 'Holded',
     icon: '📘',
     description: 'Spanish accounting: invoices, expenses, VAT, chart of accounts.',
-    authType: 'apikey',
+    // Phase 2 (ADR 0001 rev-4): connection handled by holded-agent + self-hosted mcp-holded.
+    authType: 'agent',
     category: 'finance',
     comingSoon: false,
     onboardingComplexity: 'instant',
@@ -54,7 +59,9 @@ export const INTEGRATION_CATALOG: IntegrationMeta[] = [
     name: 'Stripe',
     icon: '💳',
     description: 'Online payments, subscriptions, revenue, customers.',
-    authType: 'apikey',
+    // Phase 1 (ADR 0001 rev-4): connection handled by stripe-agent + mcp.stripe.com.
+    // The wizard calls POST /api/integrations/stripe/connect; legacy apikey path retired.
+    authType: 'agent',
     category: 'payments',
     comingSoon: false,
     onboardingComplexity: 'instant',
@@ -83,7 +90,10 @@ export const INTEGRATION_CATALOG: IntegrationMeta[] = [
     name: 'Google Calendar',
     icon: '📅',
     description: 'Events, reservations, staff shifts, deliveries calendar.',
-    authType: 'oauth2',
+    // Phase 3d (ADR 0001 rev-4): connection handled by gcal-agent + self-hosted
+    // mcp-google-calendar. Reuses the tenant's Google OAuth token from sign-in
+    // (calendar.readonly scope added via /auth/google?mode=add-google-service).
+    authType: 'agent',
     category: 'scheduling',
     comingSoon: false,
     onboardingComplexity: 'instant',
@@ -258,7 +268,9 @@ export const INTEGRATION_CATALOG: IntegrationMeta[] = [
     name: 'Toast POS',
     icon: '🍞',
     description: 'Point-of-sale & order data.',
-    authType: 'apikey',
+    // Phase 3c (ADR 0001 rev-4): connection handled by toast-agent + self-hosted mcp-toast.
+    // The wizard collects clientId / clientSecret / restaurantGuid via apikey-required form.
+    authType: 'agent',
     category: 'pos',
     comingSoon: false,
     onboardingComplexity: 'instant',

@@ -8,7 +8,7 @@ import type {
   AgentConfig,
   EmailAccountRegistryEntry,
 } from '../types.js';
-import { ENTITIES } from './schema.js';
+import { ENTITIES, RUNTIME_COLLECTIONS } from './schema.js';
 
 // ---------------------------------------------------------------------------
 // Database naming
@@ -101,6 +101,42 @@ export async function getTenantDb(tenantId: string) {
   return tenantDb(tenantId);
 }
 
+/**
+ * MongoClient handle — exposed for libraries (LangGraph MongoDBSaver) that
+ * need a raw client + database name pair, not just a Db handle.
+ */
+export async function getMongoClient(): Promise<MongoClient> {
+  return getClient();
+}
+
+// ---------------------------------------------------------------------------
+// Runtime collection accessors (per-tenant Mongo, no graph node)
+// ---------------------------------------------------------------------------
+
+export async function langgraphCheckpointsCol(tenantId: string): Promise<Collection<Record<string, any>>> {
+  return (await tenantDb(tenantId)).collection('langgraph_checkpoints');
+}
+
+export async function langgraphWritesCol(tenantId: string): Promise<Collection<Record<string, any>>> {
+  return (await tenantDb(tenantId)).collection('langgraph_writes');
+}
+
+export async function tenantAgentsCol(tenantId: string): Promise<Collection<Record<string, any>>> {
+  return (await tenantDb(tenantId)).collection('tenant_agents');
+}
+
+export async function bullmqJobsAuditCol(tenantId: string): Promise<Collection<Record<string, any>>> {
+  return (await tenantDb(tenantId)).collection('bullmq_jobs_audit');
+}
+
+// ---------------------------------------------------------------------------
+// System collection accessors — cross-tenant lookups
+// ---------------------------------------------------------------------------
+
+export async function tenantChannelsCol(): Promise<Collection<Record<string, any>>> {
+  return (await systemDb()).collection('tenant_channels');
+}
+
 // ---------------------------------------------------------------------------
 // System DB indexes — called once at startup
 // ---------------------------------------------------------------------------
@@ -114,6 +150,12 @@ export async function ensureIndexes(): Promise<void> {
   const registry = db.collection('email_account_registry');
   await registry.createIndex({ address: 1 }, { unique: true });
   await registry.createIndex({ tenantId: 1 });
+
+  // Channel binding registry — globally unique on (channel, channelAccount).
+  // Used by OpenClaw inbound webhook to resolve a channel address → tenantId.
+  const channels = db.collection('tenant_channels');
+  await channels.createIndex({ channel: 1, channelAccount: 1 }, { unique: true });
+  await channels.createIndex({ tenantId: 1 });
 
   console.log('[mongo] System indexes ensured on contra_system');
 }
@@ -129,6 +171,7 @@ export async function initTenantMongoDb(tenantId: string): Promise<void> {
   // Deduplicate: multiple entities can share a collection (e.g. OAuthToken shares email_accounts key)
   const seen = new Set<string>();
 
+  // Domain entities (canonical) — co-indexed with FalkorDB node labels
   for (const entity of ENTITIES) {
     const col = db.collection(entity.mongoCollection);
 
@@ -144,7 +187,15 @@ export async function initTenantMongoDb(tenantId: string): Promise<void> {
     }
   }
 
-  console.log(`[mongo] Tenant DB initialized: ${tenantDbName(tenantId)}`);
+  // Runtime collections (LangGraph checkpoints, tenant_agents, etc.) — Mongo only, no graph node
+  for (const rc of RUNTIME_COLLECTIONS) {
+    const col = db.collection(rc.collection);
+    for (const idx of rc.indexes) {
+      await col.createIndex(idx.fields, { unique: idx.unique ?? false });
+    }
+  }
+
+  console.log(`[mongo] Tenant DB initialized: ${tenantDbName(tenantId)} (${ENTITIES.length} entities + ${RUNTIME_COLLECTIONS.length} runtime collections)`);
 }
 
 // ---------------------------------------------------------------------------

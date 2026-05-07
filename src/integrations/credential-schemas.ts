@@ -48,75 +48,12 @@ async function safeFetch(url: string, init: RequestInit, timeoutMs = 10_000): Pr
   }
 }
 
-// ---------------------------------------------------------------------------
-// Holded — Spanish accounting
-// Docs: https://developers.holded.com/reference (invoicing API key header 'key')
-// ---------------------------------------------------------------------------
+// Holded credential schema removed in Phase 2 of ADR 0001 rev-4 —
+// holded-agent (src/agents/holded/graph.ts) now owns the connect flow.
 
-const holdedSchema: CredentialSchema = {
-  fields: [
-    {
-      key: 'apiKey',
-      label: 'Holded API Key',
-      type: 'password',
-      required: true,
-      helpText: 'Holded → Control Panel → Developers → Create API Key with read scopes.',
-      placeholder: 'xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx',
-    },
-  ],
-  validate: async (creds) => {
-    const err = missing(creds, ['apiKey']);
-    if (err) return { ok: false, error: err };
-    try {
-      const res = await safeFetch(
-        'https://api.holded.com/api/invoicing/v1/contacts?limit=1',
-        { headers: { accept: 'application/json', key: creds.apiKey } },
-      );
-      if (res.status === 401 || res.status === 403) return { ok: false, error: 'Holded rejected the API key (unauthorized).' };
-      if (!res.ok) return { ok: false, error: `Holded returned ${res.status}` };
-      return { ok: true };
-    } catch (e: any) {
-      return { ok: false, error: `Could not reach Holded: ${e?.message || e}` };
-    }
-  },
-};
-
-// ---------------------------------------------------------------------------
-// Stripe — payments
-// Docs: https://stripe.com/docs/keys — use a RESTRICTED key with read scopes
-// ---------------------------------------------------------------------------
-
-const stripeSchema: CredentialSchema = {
-  fields: [
-    {
-      key: 'apiKey',
-      label: 'Stripe Restricted API Key',
-      type: 'password',
-      required: true,
-      helpText: 'Stripe → Developers → API keys → Create restricted key. Grant READ on: Charges, Customers, Invoices, Subscriptions, Payouts.',
-      placeholder: 'rk_live_...',
-    },
-  ],
-  validate: async (creds) => {
-    const err = missing(creds, ['apiKey']);
-    if (err) return { ok: false, error: err };
-    if (!/^r?k_(live|test)_/.test(creds.apiKey)) {
-      return { ok: false, error: 'Key does not look like a Stripe key (expected rk_live_…, sk_live_…, rk_test_…, or sk_test_…).' };
-    }
-    try {
-      const res = await safeFetch(
-        'https://api.stripe.com/v1/charges?limit=1',
-        { headers: { Authorization: `Bearer ${creds.apiKey}` } },
-      );
-      if (res.status === 401) return { ok: false, error: 'Stripe rejected the key (unauthorized).' };
-      if (res.status === 403) return { ok: false, error: 'Key lacks read scope on charges. Grant READ on Charges.' };
-      if (!res.ok) return { ok: false, error: `Stripe returned ${res.status}` };
-      return { ok: true };
-    } catch (e: any) {
-      return { ok: false, error: `Could not reach Stripe: ${e?.message || e}` };
-    }
-  },
-};
+// Stripe credential schema removed in Phase 1 of ADR 0001 rev-4 —
+// stripe-agent (src/agents/stripe/graph.ts) now owns the connect flow via
+// mcp.stripe.com + mcporter. See POST /api/integrations/stripe/connect.
 
 // ---------------------------------------------------------------------------
 // TheFork — reservations (Partner API)
@@ -158,40 +95,10 @@ const theForkSchema: CredentialSchema = {
 };
 
 // ---------------------------------------------------------------------------
-// Toast POS — existing pattern
-// ---------------------------------------------------------------------------
-
-const toastSchema: CredentialSchema = {
-  fields: [
-    { key: 'clientId',       label: 'Client ID',       type: 'text',     required: true  },
-    { key: 'clientSecret',   label: 'Client Secret',   type: 'password', required: true  },
-    { key: 'restaurantGuid', label: 'Restaurant GUID', type: 'text',     required: true  },
-  ],
-  validate: async (creds) => {
-    const err = missing(creds, ['clientId', 'clientSecret', 'restaurantGuid']);
-    if (err) return { ok: false, error: err };
-    try {
-      const res = await safeFetch(
-        'https://ws-api.toasttab.com/authentication/v1/authentication/login',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            clientId:     creds.clientId,
-            clientSecret: creds.clientSecret,
-            userAccessType: 'TOAST_MACHINE_CLIENT',
-          }),
-        },
-      );
-      if (res.status === 401 || res.status === 403) return { ok: false, error: 'Toast rejected credentials (unauthorized).' };
-      if (!res.ok) return { ok: false, error: `Toast returned ${res.status}` };
-      return { ok: true };
-    } catch (e: any) {
-      return { ok: false, error: `Could not reach Toast: ${e?.message || e}` };
-    }
-  },
-};
-
+// Toast POS — schema retired in Phase 3c.
+// toast-agent now collects clientId/clientSecret/restaurantGuid via the
+// apikey-required form on POST /api/integrations/toast/connect (server.ts)
+// and validates by spawning mcp-toast and listing tools. No schema entry.
 // ---------------------------------------------------------------------------
 // Restaurant365 — existing pattern
 // ---------------------------------------------------------------------------
@@ -245,10 +152,10 @@ const genericApiKeySchema: CredentialSchema = {
 // ---------------------------------------------------------------------------
 
 const SCHEMAS: Record<string, CredentialSchema> = {
-  holded:  holdedSchema,
-  stripe:  stripeSchema,
+  // holded: removed — see Phase 2 note above
+  // stripe: removed — see Phase 1 note above
   thefork: theForkSchema,
-  toast:   toastSchema,
+  // toast: removed — see Phase 3c note above
   r365:    r365Schema,
 };
 

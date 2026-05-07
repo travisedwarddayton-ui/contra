@@ -99,6 +99,27 @@ export const ENTITIES: EntitySchema[] = [
     ],
   },
 
+  // ── Calendar (Google Calendar, MS Calendar) ─────────────────────────────────
+
+  {
+    // Shape: src/core/canonical/calendar.ts CanonicalCalendarEvent.
+    // Identity: eventId = `<source>:<calendarId>:<providerEventId>`.
+    name: 'CalendarEvent',
+    mongoCollection: 'calendar_events',
+    mongoKey: 'eventId',
+    graphLabel: 'CalendarEvent',
+    graphKey: 'eventId',
+    mongoIndexes: [
+      { fields: { accountId: 1, startsAt: -1 } },
+      { fields: { startsAt: -1 } },                  // "next event" / today's lookups
+      { fields: { source: 1, startsAt: -1 } },
+      { fields: { iCalUID: 1 } },                    // cross-calendar dedup
+      { fields: { recurringEventId: 1 } },           // walk a series
+    ],
+    vectorEmbedding: true,
+    graphIndexes: ['accountId', 'startsAt'],
+  },
+
   // ── POS (Toast, Square, Clover) ─────────────────────────────────────────────
 
   {
@@ -152,19 +173,41 @@ export const ENTITIES: EntitySchema[] = [
     ],
   },
   {
+    // Finance-source transactions (holded, r365, quickbooks, xero).
+    // Shape: src/core/canonical/finance.ts CanonicalTransaction.
+    // Stripe payments live in the separate `payments` collection (payments.ts).
     name: 'Transaction',
     mongoCollection: 'transactions',
     mongoKey: 'transactionId',
     graphLabel: 'Transaction',
     graphKey: 'transactionId',
     mongoIndexes: [
-      { fields: { accountId: 1, date: -1 } },
       { fields: { date: -1 } },
-      { fields: { type: 1 } },
-      { fields: { partyId: 1 } },
+      { fields: { source: 1, date: -1 } },        // "stripe charges last week"
+      { fields: { direction: 1, date: -1 } },     // "income last 7d"
+      { fields: { source: 1, type: 1, date: -1 } }, // narrowest common query
+      { fields: { partyId: 1, date: -1 } },       // "transactions with this customer"
+      { fields: { status: 1 } },
     ],
     vectorEmbedding: true,
-    graphIndexes: ['accountId', 'date'],
+    graphIndexes: ['source', 'date', 'direction'],
+  },
+  {
+    // Counterparty for transactions — Stripe customer / Holded contact / R365
+    // vendor / etc. NOT the same as `Contact` (email-address-keyed). This is
+    // the "who" of a CanonicalTransaction.
+    name: 'Party',
+    mongoCollection: 'parties',
+    mongoKey: 'partyId',
+    graphLabel: 'Party',
+    graphKey: 'partyId',
+    mongoIndexes: [
+      { fields: { source: 1 } },
+      { fields: { email: 1 } },
+      { fields: { lastSeenAt: -1 } },
+      { fields: { kind: 1 } },
+    ],
+    graphIndexes: ['source'],
   },
   {
     name: 'JournalEntry',
@@ -270,6 +313,76 @@ export const ENTITIES: EntitySchema[] = [
 ];
 
 // ---------------------------------------------------------------------------
+// Runtime collections — per-tenant Mongo, NO graph node
+//
+// These are workflow / system state collections that live alongside the
+// canonical ENTITIES in each tenant's database. They never get a FalkorDB
+// node — they are not domain data.
+//
+// Adding a new entry here makes initTenantMongoDb provision the indexes
+// automatically on next tenant create.
+// ---------------------------------------------------------------------------
+
+export interface RuntimeCollectionSchema {
+  name: string;
+  collection: string;
+  /** Indexes to create. Use unique:true sparingly — most runtime tables benefit from compound non-unique indexes. */
+  indexes: Array<{ fields: Record<string, 1 | -1>; unique?: boolean }>;
+  description: string;
+}
+
+export const RUNTIME_COLLECTIONS: RuntimeCollectionSchema[] = [
+  {
+    name: 'LangGraphCheckpoints',
+    collection: 'langgraph_checkpoints',
+    description: 'LangGraph state snapshots written by MongoDBSaver. One row per checkpoint per thread.',
+    indexes: [
+      { fields: { thread_id: 1, checkpoint_id: -1 } },
+      { fields: { thread_id: 1, checkpoint_ns: 1 } },
+    ],
+  },
+  {
+    name: 'LangGraphWrites',
+    collection: 'langgraph_writes',
+    description: 'LangGraph pending-writes table — barrier between nodes for resumability.',
+    indexes: [
+      { fields: { thread_id: 1, checkpoint_id: 1, task_id: 1, idx: 1 } },
+    ],
+  },
+  {
+    name: 'TenantAgents',
+    collection: 'tenant_agents',
+    description: 'Domain agents enabled for the tenant + per-agent config (schedule, channels, approval thresholds).',
+    indexes: [
+      { fields: { agentId: 1 }, unique: true },
+      { fields: { active: 1 } },
+    ],
+  },
+  {
+    name: 'BullMQJobsAudit',
+    collection: 'bullmq_jobs_audit',
+    description: 'Audit trail of BullMQ job runs — correlates jobId to the LangGraph thread_id it invoked + outcome.',
+    indexes: [
+      { fields: { jobId: 1 }, unique: true },
+      { fields: { enqueuedAt: -1 } },
+      { fields: { agentId: 1, integrationId: 1 } },
+    ],
+  },
+  {
+    name: 'Cards',
+    collection: 'cards',
+    description: 'AP-03 single-output Cards emitted by domain agents. Per-tenant; queried by UI for the dashboard timeline.',
+    indexes: [
+      { fields: { cardId: 1 }, unique: true },
+      { fields: { 'provenance.emittedAt': -1 } },
+      { fields: { kind: 1, 'provenance.emittedAt': -1 } },
+      // Reverse-lookup: "which Cards used this source?" — supports drill-down + AP-07 audit
+      { fields: { 'provenance.sources': 1, 'provenance.emittedAt': -1 } },
+    ],
+  },
+];
+
+// ---------------------------------------------------------------------------
 // Lookup helpers
 // ---------------------------------------------------------------------------
 
@@ -279,4 +392,8 @@ export function schemaByCollection(collection: string): EntitySchema | undefined
 
 export function schemaByLabel(label: string): EntitySchema | undefined {
   return ENTITIES.find(e => e.graphLabel === label);
+}
+
+export function runtimeCollectionByName(name: string): RuntimeCollectionSchema | undefined {
+  return RUNTIME_COLLECTIONS.find(c => c.collection === name);
 }

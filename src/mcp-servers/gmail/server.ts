@@ -1,0 +1,266 @@
+/**
+ * mcp-gmail — self-hosted MCP server for Gmail.
+ *
+ * Wraps Google's Gmail API behind the MCP protocol. Spawned per-call by
+ * mcporter using a stdio transport; receives a fresh access_token via
+ * env (`GMAIL_ACCESS_TOKEN`). Per-tenant isolation is enforced by Contra
+ * before spawn — this server has no concept of tenancy and does no token
+ * refresh of its own (Contra refreshes via getValidAccessToken before
+ * each call).
+ *
+ * Tools:
+ *   search_messages — Gmail query string, returns matching message metadata.
+ *                     Used by:
+ *                       - the agentic-configuration planner for cross-system
+ *                         credential discovery (Phase 1 wired this up; this
+ *                         is the first agent that actually exposes the tool)
+ *                       - gmail-agent's refresh workflow
+ *   get_message     — full message body + headers for a specific id
+ *   list_labels     — Gmail label list (for filter-building)
+ *
+ * Run:
+ *   GMAIL_ACCESS_TOKEN=<oauth-access-token> node dist/mcp-servers/gmail/server.js
+ *
+ * mcporter config (per-tenant, written by gmail-agent):
+ *   {
+ *     "mcpServers": {
+ *       "gmail": {
+ *         "command": "node",
+ *         "args":    ["dist/mcp-servers/gmail/server.js"],
+ *         "env":     { "GMAIL_ACCESS_TOKEN": "ya29...." }
+ *       }
+ *     }
+ *   }
+ */
+
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { google } from 'googleapis';
+import { z } from 'zod';
+
+function accessToken(): string {
+  const t = process.env.GMAIL_ACCESS_TOKEN;
+  if (!t) throw new Error('GMAIL_ACCESS_TOKEN environment variable is required');
+  return t;
+}
+
+function gmailClient() {
+  const auth = new google.auth.OAuth2();
+  auth.setCredentials({ access_token: accessToken() });
+  return google.gmail({ version: 'v1', auth });
+}
+
+// ---------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------
+
+const server = new McpServer({
+  name: 'mcp-gmail',
+  version: '0.1.0',
+});
+
+// ---- search_messages ------------------------------------------------------
+
+server.registerTool(
+  'search_messages',
+  {
+    title: 'Search Gmail messages',
+    description:
+      'Search the user\'s Gmail with a Gmail query string (e.g. "from:stripe.com newer_than:30d"). ' +
+      'Returns metadata (id, threadId, snippet) — use get_message for full body.',
+    inputSchema: {
+      query: z.string().describe('Gmail query string. Examples: "from:stripe.com", "subject:invoice newer_than:30d", "label:unread".'),
+      limit: z.number().int().min(1).max(50).optional().describe('Max results (default 25, max 50).'),
+    },
+  },
+  async ({ query, limit }) => {
+    const gmail = gmailClient();
+    const list = await gmail.users.messages.list({
+      userId:     'me',
+      q:          query,
+      maxResults: limit ?? 25,
+    });
+    const ids = (list.data.messages ?? []).map(m => m.id).filter(Boolean) as string[];
+
+    // Fetch metadata for each id (parallel, capped).
+    const detailed = await Promise.all(
+      ids.map(async (id) => {
+        try {
+          const m = await gmail.users.messages.get({
+            userId: 'me',
+            id,
+            format: 'metadata',
+            metadataHeaders: ['From', 'Subject', 'Date'],
+          });
+          const headers = (m.data.payload?.headers ?? []).reduce<Record<string, string>>((acc, h) => {
+            if (h.name && h.value) acc[h.name.toLowerCase()] = h.value;
+            return acc;
+          }, {});
+          return {
+            id,
+            threadId:  m.data.threadId,
+            snippet:   m.data.snippet ?? '',
+            from:      headers['from']    ?? '',
+            subject:   headers['subject'] ?? '',
+            date:      headers['date']    ?? '',
+            labelIds:  m.data.labelIds ?? [],
+          };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    const results = detailed.filter(Boolean);
+    return { content: [{ type: 'text', text: JSON.stringify(results) }] };
+  },
+);
+
+// ---- get_message ----------------------------------------------------------
+
+server.registerTool(
+  'get_message',
+  {
+    title: 'Get a single Gmail message',
+    description: 'Fetch full body + headers for a specific message id.',
+    inputSchema: {
+      messageId: z.string().describe('Gmail message id (e.g. "18b1d4..." — same shape as search_messages.id).'),
+    },
+  },
+  async ({ messageId }) => {
+    const gmail = gmailClient();
+    const m = await gmail.users.messages.get({ userId: 'me', id: messageId, format: 'full' });
+    const headers = (m.data.payload?.headers ?? []).reduce<Record<string, string>>((acc, h) => {
+      if (h.name && h.value) acc[h.name.toLowerCase()] = h.value;
+      return acc;
+    }, {});
+    const body = decodeBody(m.data.payload);
+    const out = {
+      id:         m.data.id,
+      threadId:   m.data.threadId,
+      snippet:    m.data.snippet ?? '',
+      from:       headers['from']    ?? '',
+      to:         headers['to']      ?? '',
+      subject:    headers['subject'] ?? '',
+      date:       headers['date']    ?? '',
+      labelIds:   m.data.labelIds ?? [],
+      bodyText:   body,
+    };
+    return { content: [{ type: 'text', text: JSON.stringify(out) }] };
+  },
+);
+
+// ---- send_reply -----------------------------------------------------------
+
+server.registerTool(
+  'send_reply',
+  {
+    title: 'Reply to a Gmail message',
+    description:
+      'Send a plain-text reply to a specific message. Preserves the original ' +
+      'thread (sets threadId + In-Reply-To) so the new message lands in the ' +
+      'same conversation.',
+    inputSchema: {
+      replyTo: z.string().describe('Gmail message id to reply to.'),
+      body:    z.string().min(1).describe('Plain-text body of the reply.'),
+    },
+  },
+  async ({ replyTo, body }) => {
+    const gmail = gmailClient();
+    // Fetch the original to extract Subject / From / Message-ID for proper threading.
+    const orig = await gmail.users.messages.get({
+      userId: 'me',
+      id:     replyTo,
+      format: 'metadata',
+      metadataHeaders: ['From', 'To', 'Subject', 'Message-ID'],
+    });
+    const headers = (orig.data.payload?.headers ?? []).reduce<Record<string, string>>((acc, h) => {
+      if (h.name && h.value) acc[h.name.toLowerCase()] = h.value;
+      return acc;
+    }, {});
+    const to       = headers['from'] ?? '';
+    const subject  = headers['subject'] ?? '';
+    const inReplyTo = headers['message-id'] ?? '';
+    const replySubject = subject.startsWith('Re:') ? subject : `Re: ${subject}`;
+
+    // Build RFC 822 message
+    const lines = [
+      `To: ${to}`,
+      `Subject: ${replySubject}`,
+      ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`, `References: ${inReplyTo}`] : []),
+      'Content-Type: text/plain; charset="UTF-8"',
+      'MIME-Version: 1.0',
+      '',
+      body,
+    ];
+    const raw = Buffer.from(lines.join('\r\n')).toString('base64url');
+
+    const sent = await gmail.users.messages.send({
+      userId: 'me',
+      requestBody: {
+        raw,
+        threadId: orig.data.threadId ?? undefined,
+      },
+    });
+    return {
+      content: [{ type: 'text', text: JSON.stringify({
+        sentMessageId: sent.data.id,
+        threadId:      sent.data.threadId,
+      }) }],
+    };
+  },
+);
+
+// ---- list_labels ----------------------------------------------------------
+
+server.registerTool(
+  'list_labels',
+  {
+    title: 'List Gmail labels',
+    description: 'Returns all labels (system + user-defined). Useful for building filtered queries.',
+    inputSchema: {},
+  },
+  async () => {
+    const gmail = gmailClient();
+    const r = await gmail.users.labels.list({ userId: 'me' });
+    const labels = (r.data.labels ?? []).map(l => ({ id: l.id, name: l.name, type: l.type }));
+    return { content: [{ type: 'text', text: JSON.stringify(labels) }] };
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Walk Gmail's MIME tree and concat any text/plain parts. Falls back to
+ * snippet if no plain part exists. Strips base64url decoding.
+ */
+function decodeBody(payload: any): string {
+  if (!payload) return '';
+  const collect = (part: any): string => {
+    if (!part) return '';
+    if (part.mimeType === 'text/plain' && part.body?.data) {
+      return Buffer.from(part.body.data, 'base64url').toString('utf-8');
+    }
+    if (Array.isArray(part.parts)) {
+      return part.parts.map(collect).filter(Boolean).join('\n');
+    }
+    return '';
+  };
+  return collect(payload);
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+
+async function main(): Promise<void> {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  process.stderr.write('[mcp-gmail] ready\n');
+}
+
+main().catch((err) => {
+  process.stderr.write(`[mcp-gmail] fatal: ${err?.message ?? err}\n`);
+  process.exit(1);
+});

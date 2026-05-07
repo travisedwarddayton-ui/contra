@@ -1058,8 +1058,237 @@ function handleIntegrationClick(card) {
     return;
   }
 
+  // 'agent' authType (rev-4) — invoke the integration agent's connect graph,
+  // which plans the path (oauth / apikey / cross-system-discovery) and
+  // returns a structured result. Render the right step based on result.status.
+  if (authType === 'agent') {
+    handleAgentConnect(id);
+    return;
+  }
+
   // apikey / credentials — fetch the field schema from server and render a form
   showCredForm(id);
+}
+
+async function handleAgentConnect(id) {
+  const intg = integrations.find(i => i.id === id);
+  const area = document.getElementById('cred-form-area');
+  if (area) {
+    area.innerHTML = `<div style="color:#888;font-size:13px">Configuring ${esc(intg?.name || id)}…</div>`;
+  }
+  let res;
+  try {
+    res = await apiFetch(`/api/integrations/${id}/connect`, { method: 'POST' });
+  } catch (err) {
+    if (area) area.innerHTML = `<div style="color:#b91c1c">Failed to start configuration: ${esc(err.message)}</div>`;
+    return;
+  }
+  if (res.status === 'connected') {
+    // Some agents (Holded today) attach an optional inline second step —
+    // e.g. digital-cert upload. Handle that before closing the wizard.
+    if (res.certPrompt) {
+      showAgentCertForm(id, res.certPrompt);
+      return;
+    }
+    showToast(`Connected ${intg?.name || id}.`, 'success');
+    integrations = await apiFetch('/api/integrations').catch(() => integrations);
+    renderIntegrationGrid(document.getElementById('ob-body') || document.getElementById('integration-modal-body'));
+    return;
+  }
+  if (res.status === 'oauth-required') {
+    // Browser navigates to the provider's authorize URL; the OAuth callback
+    // route on Contra will receive the code, exchange it, persist the token,
+    // and redirect back to the dashboard.
+    location.href = res.authUrl;
+    return;
+  }
+  if (res.status === 'apikey-required' || res.status === 'apikey-suggested') {
+    showAgentApikeyForm(id, res);
+    return;
+  }
+  if (res.status === 'error') {
+    if (area) area.innerHTML = `<div style="color:#b91c1c">Configuration failed: ${esc(res.message || 'unknown error')}</div>`;
+    return;
+  }
+}
+
+/**
+ * Render an apikey form for the agent-backed connect flow. The form POSTs
+ * back to /api/integrations/<id>/connect with the form values; the agent's
+ * connect graph re-runs with the credentials present, registers the MCP
+ * server, and either succeeds or returns an error.
+ *
+ * If the connect response carries a `certPrompt` (Holded today), this
+ * function chains into the inline cert-upload step before closing the wizard.
+ *
+ * Optional `payload.suggestedKey` pre-fills a candidate the planner found via
+ * cross-system credential discovery — the user MUST explicitly approve.
+ */
+function showAgentApikeyForm(id, payload) {
+  const intg = integrations.find(i => i.id === id);
+  const area = document.getElementById('cred-form-area');
+  if (!area) return;
+  const fields = payload.fields || [{ key: 'apiKey', label: 'API Key' }];
+  const suggested = payload.suggestedKey || '';
+  const suggestionBanner = suggested ? `
+    <div class="cred-form-suggestion" style="background:#f0f7ff;padding:8px;border-radius:6px;margin-bottom:8px;font-size:13px">
+      🔍 Found a candidate credential in your <strong>${esc(payload.source || 'connected systems')}</strong>.
+      Review and click <em>Connect</em> to use it, or paste your own key.
+    </div>
+  ` : '';
+  area.innerHTML = `
+    <div class="cred-form">
+      <div class="cred-form-title">${esc(intg?.icon || '')} Connect ${esc(intg?.name || id)}</div>
+      ${payload.reason ? `<div class="cred-form-help" style="color:#666;font-size:12px;margin-bottom:8px">${esc(payload.reason)}</div>` : ''}
+      ${suggestionBanner}
+      ${fields.map(f => `
+        <div class="form-group">
+          <label class="form-label" for="cred-${esc(id)}-${esc(f.key)}">${esc(f.label)}${f.required === false ? '' : ' *'}</label>
+          <input class="form-input" id="cred-${esc(id)}-${esc(f.key)}"
+                 type="${f.secret === true || f.key.toLowerCase().includes('secret') || f.key.toLowerCase().includes('key') || f.key.toLowerCase().includes('passphrase') ? 'password' : 'text'}"
+                 autocomplete="off" spellcheck="false"
+                 value="${esc(f.key === 'apiKey' ? suggested : '')}" />
+          ${f.helpText ? `<div class="form-help">${esc(f.helpText)}</div>` : ''}
+        </div>
+      `).join('')}
+      <div class="cred-form-error" id="cred-form-error" style="display:none"></div>
+      <div class="cred-form-actions">
+        <button class="btn btn-primary btn-sm" id="cred-save-btn">Connect</button>
+        <button class="btn btn-ghost btn-sm" id="cred-cancel-btn">Cancel</button>
+      </div>
+    </div>
+  `;
+  document.getElementById('cred-cancel-btn').addEventListener('click', () => { area.innerHTML = ''; });
+  document.getElementById('cred-save-btn').addEventListener('click', async () => {
+    const creds = {};
+    for (const f of fields) {
+      creds[f.key] = (document.getElementById(`cred-${id}-${f.key}`)?.value || '').trim();
+    }
+    const btn = document.getElementById('cred-save-btn');
+    btn.disabled = true; btn.textContent = 'Validating…';
+    try {
+      // Agent-backed connect: POST back to /connect with the credentials.
+      // The connect graph re-runs with the values present, registers MCP, probes.
+      const res = await apiFetch(`/api/integrations/${id}/connect`, {
+        method: 'POST',
+        body: JSON.stringify(creds),
+      });
+      if (res.status === 'error') {
+        throw new Error(res.message || 'Connect failed.');
+      }
+      // Inline cert step (Holded). Chain into it before closing the wizard.
+      if (res.certPrompt) {
+        showAgentCertForm(id, res.certPrompt);
+        return;
+      }
+      showToast(`Connected ${intg?.name || id}.`, 'success');
+      integrations = await apiFetch('/api/integrations').catch(() => integrations);
+      renderIntegrationGrid(document.getElementById('ob-body') || document.getElementById('integration-modal-body'));
+    } catch (err) {
+      btn.disabled = false; btn.textContent = 'Connect';
+      const errBox = document.getElementById('cred-form-error');
+      if (errBox) { errBox.textContent = err.message || 'Failed to connect.'; errBox.style.display = 'block'; }
+    }
+  });
+}
+
+/**
+ * Render the inline OPTIONAL cert-upload step (Phase: Holded digital cert).
+ *
+ * Spec: payload.fields = [{ key: 'pfxBase64', type: 'file', accept, encoding: 'base64' },
+ *                         { key: 'passphrase', type: 'password' }]
+ *       payload.postPath = '/api/integrations/holded/cert'
+ *       payload.skipPath = '/api/integrations/holded/cert?skip=1'
+ *
+ * The .p12 / .pfx file is read in the browser, base64-encoded via
+ * FileReader.readAsDataURL, and submitted along with the passphrase.
+ * "Skip" closes the wizard with the integration still connected (cert is
+ * documented as optional).
+ */
+function showAgentCertForm(id, certPrompt) {
+  const intg = integrations.find(i => i.id === id);
+  const area = document.getElementById('cred-form-area');
+  if (!area) return;
+  const fields = certPrompt.fields || [];
+  area.innerHTML = `
+    <div class="cred-form">
+      <div class="cred-form-title">${esc(intg?.icon || '')} ${esc(certPrompt.heading || 'Optional')}</div>
+      ${certPrompt.description ? `<div class="cred-form-help" style="color:#666;font-size:12px;margin-bottom:8px">${esc(certPrompt.description)}</div>` : ''}
+      ${fields.map(f => `
+        <div class="form-group">
+          <label class="form-label" for="cert-${esc(id)}-${esc(f.key)}">
+            ${esc(f.label)}${f.required ? ' *' : ''}
+          </label>
+          ${f.type === 'file'
+            ? `<input class="form-input" id="cert-${esc(id)}-${esc(f.key)}" type="file" accept="${esc(f.accept || '')}" />`
+            : `<input class="form-input" id="cert-${esc(id)}-${esc(f.key)}" type="password" autocomplete="off" spellcheck="false" />`
+          }
+          ${f.helpText ? `<div class="form-help">${esc(f.helpText)}</div>` : ''}
+        </div>
+      `).join('')}
+      <div class="cred-form-error" id="cert-form-error" style="display:none"></div>
+      <div class="cred-form-actions">
+        <button class="btn btn-primary btn-sm" id="cert-save-btn">Attach certificate</button>
+        <button class="btn btn-ghost btn-sm"   id="cert-skip-btn">Skip — I'll add it later</button>
+      </div>
+    </div>
+  `;
+
+  const closeWizard = async (toastMsg) => {
+    showToast(toastMsg, 'success');
+    integrations = await apiFetch('/api/integrations').catch(() => integrations);
+    renderIntegrationGrid(document.getElementById('ob-body') || document.getElementById('integration-modal-body'));
+  };
+
+  document.getElementById('cert-skip-btn').addEventListener('click', async () => {
+    try {
+      await apiFetch(certPrompt.skipPath || `${certPrompt.postPath}?skip=1`, { method: 'POST' });
+    } catch (err) { /* skip is best-effort */ }
+    closeWizard(`Connected ${intg?.name || id}.`);
+  });
+
+  document.getElementById('cert-save-btn').addEventListener('click', async () => {
+    const fileField = fields.find(f => f.type === 'file');
+    const passField = fields.find(f => f.type === 'password' || f.type === 'text');
+    const fileInput = document.getElementById(`cert-${id}-${fileField?.key}`);
+    const passInput = document.getElementById(`cert-${id}-${passField?.key}`);
+    const errBox    = document.getElementById('cert-form-error');
+    const btn       = document.getElementById('cert-save-btn');
+    const file = fileInput?.files?.[0];
+    if (!file) {
+      errBox.textContent = 'Choose a .p12 or .pfx file first.'; errBox.style.display = 'block'; return;
+    }
+    const passphrase = (passInput?.value || '').trim();
+    if (!passphrase) {
+      errBox.textContent = 'Enter the certificate passphrase.'; errBox.style.display = 'block'; return;
+    }
+    btn.disabled = true; btn.textContent = 'Attaching…';
+    try {
+      const pfxBase64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          // FileReader.readAsDataURL yields "data:application/...;base64,<b64>"
+          const u = String(reader.result || '');
+          const idx = u.indexOf(',');
+          resolve(idx >= 0 ? u.slice(idx + 1) : u);
+        };
+        reader.onerror = () => reject(reader.error || new Error('Failed to read file'));
+        reader.readAsDataURL(file);
+      });
+      const r = await apiFetch(certPrompt.postPath, {
+        method: 'POST',
+        body: JSON.stringify({ pfxBase64, passphrase }),
+      });
+      if (r.status === 'error') throw new Error(r.message || 'Attach failed.');
+      const meta = r.metadata || {};
+      const expiry = meta.validTo ? new Date(meta.validTo).toLocaleDateString() : '';
+      closeWizard(`Connected ${intg?.name || id} — cert valid until ${expiry}.`);
+    } catch (err) {
+      btn.disabled = false; btn.textContent = 'Attach certificate';
+      errBox.textContent = err.message || 'Could not attach certificate.';
+      errBox.style.display = 'block';
+    }
+  });
 }
 
 async function showCredForm(id) {

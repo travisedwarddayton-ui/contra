@@ -1,0 +1,448 @@
+/**
+ * gmail-agent — third integration agent under rev-4.
+ *
+ * Distinguishing feature: gmail-agent leverages Contra's EXISTING Google
+ * OAuth flow (the one tenants use to sign in). It does NOT trigger a
+ * separate OAuth dance. Instead:
+ *
+ *   - On connect: looks up the tenant's Gmail email_accounts (created by
+ *     `core/auth.ts` on sign-in / add-inbox flows). If at least one exists,
+ *     registers the mcp-gmail stdio server in mcporter.json with a fresh
+ *     access_token via env. If none, returns 'oauth-required' pointing at
+ *     the existing /auth/google?mode=add-inbox endpoint.
+ *
+ *   - Before any tool call: refreshes the access_token via the existing
+ *     `getValidAccessToken` helper, then rewrites the mcporter.json env so
+ *     the next stdio spawn picks up a fresh token. Google access_tokens
+ *     are 1-hour TTL; refresh on every invokeRefresh / invokeSearch keeps
+ *     the spawned server's window valid.
+ *
+ * This integration is the load-bearing piece for cross-system credential
+ * discovery (Phase 1's planner): once gmail-agent is connected, the planner
+ * can plan a Gmail search to find cached creds for providers that email API
+ * keys (Twilio, Mailgun, etc.). gmail-agent is also the foundation for
+ * google_calendar / google_drive / google_business agents in Phase 3.x —
+ * those reuse the same OAuth token with broader scopes.
+ *
+ * Tools the agent exposes (via mcporter, after connect):
+ *   gmail.search_messages — Gmail query string → matching metadata
+ *   gmail.get_message     — fetch one message with full body
+ *   gmail.list_labels     — labels
+ */
+
+import { StateGraph, Annotation, START, END } from '@langchain/langgraph';
+import path from 'node:path';
+import {
+  callToolForTenant,
+  listToolsForTenant,
+  upsertTenantMcpServer,
+  removeTenantMcpServer,
+  readTenantMcporterConfig,
+  writeTenantMcporterConfig,
+} from '../../core/agents/mcp.js';
+import { compileFor, invokeAgent } from '../../core/agents/base.js';
+import {
+  agentId as makeAgentId,
+  type TenantId,
+} from '../../core/types/branded.js';
+import { listAccountsByTenant } from '../../core/email-accounts.js';
+import { getValidAccessToken } from '../../core/oauth-refresh.js';
+import { persistCanonicalEmails } from '../../core/canonical/persist-emails.js';
+import type { CanonicalEmail } from '../../core/canonical/email.js';
+export type { CanonicalEmail } from '../../core/canonical/email.js';
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+export const GMAIL_AGENT_ID        = makeAgentId('gmail-agent');
+export const GMAIL_MCP_SERVER_NAME = 'gmail';
+
+function gmailMcpStdioCommand(): { command: string; args: string[] } {
+  if (process.env.GMAIL_MCP_COMMAND_PATH) {
+    return { command: 'node', args: [process.env.GMAIL_MCP_COMMAND_PATH] };
+  }
+  return { command: 'node', args: [path.resolve('dist/mcp-servers/gmail/server.js')] };
+}
+
+// ---------------------------------------------------------------------------
+// Token plumbing — refresh + rewrite mcporter env so next stdio spawn is fresh
+// ---------------------------------------------------------------------------
+
+/**
+ * Pick the tenant's primary Gmail account. v1: first connected, healthy
+ * inbox. Multi-inbox routing comes in Phase 3.x when we add UI for it.
+ */
+async function pickPrimaryGmailAccountId(tenantId: TenantId): Promise<string | null> {
+  const accounts = await listAccountsByTenant(tenantId);
+  const gmail = accounts.find(a => a.provider === 'gmail' && a.isConnected && !a.needsReauth);
+  return gmail?.accountId ?? null;
+}
+
+/**
+ * Refresh the access token via existing core machinery, then write it into
+ * the tenant's mcporter.json env block so the next stdio spawn picks it up.
+ * Idempotent.
+ */
+async function ensureFreshTokenInMcpConfig(tenantId: TenantId): Promise<{ ok: true; accountId: string } | { ok: false; reason: string }> {
+  const accountId = await pickPrimaryGmailAccountId(tenantId);
+  if (!accountId) return { ok: false, reason: 'No connected Gmail inbox for tenant — sign in or add-inbox via /auth/google.' };
+
+  let token: string;
+  try {
+    token = await getValidAccessToken(tenantId, accountId);
+  } catch (err: any) {
+    return { ok: false, reason: `Gmail token refresh failed: ${err?.message ?? err}` };
+  }
+
+  const cmd = gmailMcpStdioCommand();
+  const cfg = await readTenantMcporterConfig(tenantId);
+  cfg.mcpServers[GMAIL_MCP_SERVER_NAME] = {
+    command: cmd.command,
+    args:    cmd.args,
+    transport: 'stdio',
+    env: {
+      GMAIL_ACCESS_TOKEN: token,
+    },
+  };
+  await writeTenantMcporterConfig(tenantId, cfg);
+  return { ok: true, accountId };
+}
+
+// ===========================================================================
+// CONNECT — register Gmail MCP using the tenant's existing OAuth account
+// ===========================================================================
+
+const ConnectState = Annotation.Root({
+  tenantId: Annotation<TenantId>,
+  result:   Annotation<{
+    status:    'connected' | 'oauth-required' | 'error';
+    tools?:    Array<{ name: string; description?: string }>;
+    authUrl?:  string;
+    accountId?: string;
+    message?:  string;
+  } | null>({ default: () => null, reducer: (_, v) => v }),
+});
+
+const connectGraphBuilder = new StateGraph(ConnectState)
+  .addNode('ensure-token', async (state) => {
+    const r = await ensureFreshTokenInMcpConfig(state.tenantId);
+    if (!r.ok) {
+      return {
+        result: {
+          status:  'oauth-required' as const,
+          authUrl: '/auth/google',
+          message: r.reason,
+        },
+      };
+    }
+    return {
+      result: { status: 'connected' as const, accountId: r.accountId },
+    };
+  })
+  .addNode('verify', async (state) => {
+    if (state.result?.status !== 'connected') return {};
+    try {
+      const tools = await listToolsForTenant(state.tenantId, GMAIL_MCP_SERVER_NAME);
+      return {
+        result: {
+          ...state.result,
+          tools: tools.map(t => ({ name: t.name, description: t.description })),
+        },
+      };
+    } catch (err: any) {
+      return {
+        result: {
+          status:  'error' as const,
+          message: `Gmail probe failed: ${err?.message ?? err}`,
+        },
+      };
+    }
+  })
+  .addEdge(START, 'ensure-token')
+  .addEdge('ensure-token', 'verify')
+  .addEdge('verify', END);
+
+export async function invokeConnect(tenantId: TenantId): Promise<{
+  status:    'connected' | 'oauth-required' | 'error';
+  tools?:    Array<{ name: string; description?: string }>;
+  authUrl?:  string;
+  accountId?: string;
+  message?:  string;
+}> {
+  const compiled = await compileFor(tenantId, connectGraphBuilder);
+  const { result } = await invokeAgent({
+    tenantId,
+    agentId: GMAIL_AGENT_ID,
+    graph:   compiled,
+    input:   { tenantId },
+  });
+  const final = result as { result: any };
+  return final.result ?? { status: 'error', message: 'connect graph returned no result' };
+}
+
+// ===========================================================================
+// SEARCH MESSAGES — callable subgraph for the planner's cross-system discovery
+// ===========================================================================
+//
+// This is the load-bearing tool for Phase 1's agentic-configuration planner:
+// when planning to connect e.g. Twilio (which emails API keys), the planner
+// can dispatch `cross-system-discovery` with source='gmail' tool='search_messages'
+// args={query:'from:twilio.com api key newer_than:90d'}. The result lands in
+// the wizard with an explicit approval gate before the credential is used.
+
+const SearchMessagesState = Annotation.Root({
+  tenantId: Annotation<TenantId>,
+  query:    Annotation<string>({ default: () => '', reducer: (_, v) => v }),
+  limit:    Annotation<number>({ default: () => 25, reducer: (_, v) => v }),
+  results:  Annotation<Array<{
+    id: string;
+    threadId: string | null;
+    from: string;
+    subject: string;
+    snippet: string;
+    date: string;
+  }>>({ default: () => [], reducer: (_, v) => v }),
+  needsReauth: Annotation<boolean>({ default: () => false, reducer: (_, v) => v }),
+});
+
+const searchGraphBuilder = new StateGraph(SearchMessagesState)
+  .addNode('refresh-token', async (state) => {
+    const r = await ensureFreshTokenInMcpConfig(state.tenantId);
+    if (!r.ok) return { needsReauth: true };
+    return {};
+  })
+  .addNode('search', async (state) => {
+    if (state.needsReauth) return {};
+    try {
+      const r: any = await callToolForTenant(
+        state.tenantId,
+        GMAIL_MCP_SERVER_NAME,
+        'search_messages',
+        { query: state.query, limit: state.limit },
+      );
+      return { results: extractJsonFromMcpResult(r) };
+    } catch (err: any) {
+      const msg = String(err?.message ?? err);
+      if (/401|unauthor/i.test(msg)) return { needsReauth: true };
+      throw err;
+    }
+  })
+  .addEdge(START, 'refresh-token')
+  .addConditionalEdges('refresh-token', (s) => (s.needsReauth ? END : 'search'))
+  .addEdge('search', END);
+
+export async function invokeSearchMessages(
+  tenantId: TenantId,
+  query: string,
+  limit: number = 25,
+): Promise<{
+  results: Array<{ id: string; threadId: string | null; from: string; subject: string; snippet: string; date: string }>;
+  needsReauth: boolean;
+}> {
+  const compiled = await compileFor(tenantId, searchGraphBuilder);
+  const { result } = await invokeAgent({
+    tenantId,
+    agentId: GMAIL_AGENT_ID,
+    graph:   compiled,
+    input:   { tenantId, query, limit },
+  });
+  const final = result as { results: any[]; needsReauth: boolean };
+  return { results: final.results ?? [], needsReauth: final.needsReauth ?? false };
+}
+
+// ===========================================================================
+// REFRESH — scheduled sync: pull recent messages, canonicalize, persist
+// ===========================================================================
+
+const RefreshState = Annotation.Root({
+  tenantId:    Annotation<TenantId>,
+  windowDays:  Annotation<number>({ default: () => 1, reducer: (_, v) => v }),
+  accountId:   Annotation<string>({ default: () => '', reducer: (_, v) => v }),
+  rawMessages: Annotation<any[]>({ default: () => [], reducer: (_, v) => v }),
+  canonical:   Annotation<CanonicalEmail[]>({ default: () => [], reducer: (_, v) => v }),
+  needsReauth: Annotation<boolean>({ default: () => false, reducer: (_, v) => v }),
+});
+
+const refreshGraphBuilder = new StateGraph(RefreshState)
+  .addNode('refresh-token', async (state) => {
+    const r = await ensureFreshTokenInMcpConfig(state.tenantId);
+    if (!r.ok) return { needsReauth: true };
+    return { accountId: r.accountId };
+  })
+  .addNode('search', async (state) => {
+    if (state.needsReauth) return {};
+    try {
+      const r: any = await callToolForTenant(
+        state.tenantId,
+        GMAIL_MCP_SERVER_NAME,
+        'search_messages',
+        { query: `newer_than:${state.windowDays}d`, limit: 50 },
+      );
+      return { rawMessages: extractJsonFromMcpResult(r) };
+    } catch (err: any) {
+      const msg = String(err?.message ?? err);
+      if (/401|unauthor/i.test(msg)) return { needsReauth: true };
+      throw err;
+    }
+  })
+  .addNode('canonicalize', async (state) => {
+    const canonical = state.rawMessages
+      .map((m) => projectGmailMessageToCanonical(m, state.accountId))
+      .filter((e): e is CanonicalEmail => e !== null);
+    return { canonical };
+  })
+  .addNode('persist', async (state) => {
+    if (state.canonical.length === 0) return {};
+    const r = await persistCanonicalEmails({ tenantId: state.tenantId, emails: state.canonical });
+    console.log(`[gmail-agent] persisted: ${r.emailsWritten} emails, ${r.partiesUpserted} parties, ${r.edgesWritten} FROM edges`);
+    return {};
+  })
+  .addEdge(START, 'refresh-token')
+  .addConditionalEdges('refresh-token', (s) => (s.needsReauth ? END : 'search'))
+  .addConditionalEdges('search', (s) => (s.needsReauth ? END : 'canonicalize'))
+  .addEdge('canonicalize', 'persist')
+  .addEdge('persist', END);
+
+export async function invokeRefresh(tenantId: TenantId): Promise<{ count: number; needsReauth: boolean }> {
+  const compiled = await compileFor(tenantId, refreshGraphBuilder);
+  const { result } = await invokeAgent({
+    tenantId,
+    agentId: GMAIL_AGENT_ID,
+    graph:   compiled,
+    input:   { tenantId, windowDays: 1 },
+  });
+  const final = result as { canonical: CanonicalEmail[]; needsReauth: boolean };
+  if (final.needsReauth) {
+    console.warn(`[gmail-agent] refresh: needs reauth for tenant ${tenantId}`);
+  }
+  return { count: final.canonical?.length ?? 0, needsReauth: final.needsReauth ?? false };
+}
+
+// ===========================================================================
+// SEND REPLY — proxy through the MCP server's send_reply tool
+// ===========================================================================
+
+/**
+ * Send a reply to a Gmail message. Refreshes the access token first via the
+ * standard plumbing, then dispatches `gmail.send_reply` through mcporter.
+ *
+ * Returns the sent message id + thread id, matching the legacy connector's
+ * shape so the existing reply endpoint can swap implementations cleanly.
+ */
+export async function invokeSendReply(
+  tenantId: TenantId,
+  replyToMessageId: string,
+  body: string,
+): Promise<{ sentMessageId: string; threadId: string }> {
+  const r = await ensureFreshTokenInMcpConfig(tenantId);
+  if (!r.ok) throw new Error(`Cannot send reply: ${r.reason}`);
+
+  // Strip the 'gmail:' namespace if the caller passed a CanonicalEmail.messageId.
+  const providerId = replyToMessageId.startsWith('gmail:')
+    ? replyToMessageId.slice('gmail:'.length)
+    : replyToMessageId;
+
+  const result: any = await callToolForTenant(
+    tenantId,
+    GMAIL_MCP_SERVER_NAME,
+    'send_reply',
+    { replyTo: providerId, body },
+  );
+
+  // mcporter wraps results: { content: [{ type: 'text', text: '<JSON>' }] }
+  const arr = extractJsonFromMcpResult(result);
+  // The send_reply tool returns a single object, not an array — extractor wrapping handles both shapes.
+  const parsed = Array.isArray(arr) && arr.length === 0
+    ? extractFirstJsonObjectFromMcpResult(result)
+    : arr[0];
+  if (!parsed?.sentMessageId) throw new Error('send_reply returned no sentMessageId');
+  return {
+    sentMessageId: String(parsed.sentMessageId),
+    threadId:      String(parsed.threadId ?? ''),
+  };
+}
+
+function extractFirstJsonObjectFromMcpResult(result: any): any {
+  if (Array.isArray(result?.content)) {
+    for (const part of result.content) {
+      if (part?.type === 'text' && typeof part.text === 'string') {
+        try { return JSON.parse(part.text); } catch {/* ignore */}
+      }
+    }
+  }
+  return null;
+}
+
+// ===========================================================================
+// DISCONNECT
+// ===========================================================================
+
+export async function invokeDisconnect(tenantId: TenantId): Promise<void> {
+  await removeTenantMcpServer(tenantId, GMAIL_MCP_SERVER_NAME);
+  console.log(`[gmail-agent] disconnected for tenant ${tenantId}`);
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function extractJsonFromMcpResult(result: any): any[] {
+  if (!result) return [];
+  if (Array.isArray(result?.content)) {
+    for (const part of result.content) {
+      if (part?.type === 'text' && typeof part.text === 'string') {
+        try {
+          const parsed = JSON.parse(part.text);
+          if (Array.isArray(parsed)) return parsed;
+        } catch {/* ignore */}
+      }
+    }
+  }
+  if (Array.isArray(result)) return result;
+  return [];
+}
+
+function parseFromHeader(from: string): { name: string; address: string } {
+  // "Display Name <addr@host>" or "addr@host"
+  const m = from.match(/^\s*(?:"?([^"<]*?)"?\s*)?<([^>]+)>\s*$/);
+  if (m) return { name: (m[1] ?? '').trim(), address: m[2].toLowerCase() };
+  return { name: '', address: from.trim().toLowerCase() };
+}
+
+function projectGmailMessageToCanonical(m: any, accountId: string): CanonicalEmail | null {
+  if (!m || typeof m !== 'object' || typeof m.id !== 'string') return null;
+  const { name, address } = parseFromHeader(String(m.from ?? ''));
+  const labelIds: string[] = Array.isArray(m.labelIds) ? m.labelIds.map(String) : [];
+  const dateStr = String(m.date ?? '');
+  const receivedAt = dateStr ? new Date(dateStr) : new Date();
+  // Project to the rich CanonicalEmail shape (core/canonical/email.ts).
+  // Fields not available from search-metadata stay empty/false rather than
+  // null, to match the existing schema's defaults.
+  return {
+    messageId:       `gmail:${m.id}`,
+    accountId,
+    threadId:        typeof m.threadId === 'string' ? `gmail:${m.threadId}` : null,
+    source:          'gmail',
+    subject:         String(m.subject ?? ''),
+    fromAddress:     address,
+    fromName:        name || null,
+    toAddresses:     [],   // metadata-only fetch; to/cc/bcc need format=full
+    ccAddresses:     [],
+    bccAddresses:    [],
+    replyToAddress:  null,
+    bodyText:        String(m.snippet ?? ''),
+    bodyHtml:        null,
+    snippet:         String(m.snippet ?? ''),
+    receivedAt,
+    sentAt:          null,
+    isRead:          !labelIds.includes('UNREAD'),
+    isStarred:       labelIds.includes('STARRED'),
+    isDraft:         labelIds.includes('DRAFT'),
+    hasAttachments:  false,    // determined from full payload; not in metadata
+    attachmentCount: 0,
+    labels:          labelIds,
+    importance:      labelIds.includes('IMPORTANT') ? 'high' : 'normal',
+    sizeBytes:       null,
+  };
+}
