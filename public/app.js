@@ -1145,6 +1145,23 @@ function rerenderMarketplace() {
 }
 
 /**
+ * Call after every successful integration connect. Re-fetches BOTH the
+ * marketplace state AND the sidebar agent list, then re-renders both.
+ * Without this, server-side provisionAgents fires correctly but the
+ * sidebar stays stale until the user reloads the page.
+ */
+async function refreshAfterConnect() {
+  try {
+    [integrations, agents] = await Promise.all([
+      apiFetch('/api/integrations').catch(() => integrations),
+      apiFetch('/api/agents').catch(() => agents),
+    ]);
+  } catch { /* keep prior state */ }
+  rerenderMarketplace();
+  renderSidebar();
+}
+
+/**
  * Actually run the integration's connect flow — this is what the wizard's
  * "Connect <Name> →" button calls, and what the settings modal calls
  * directly on click. Split out so both code paths share one source of truth.
@@ -1291,8 +1308,7 @@ function startRemoteBrowserFlow(integrationId) {
     window.removeEventListener('message', onMessage);
     if (m.ok) {
       showToast(`Connected ${intg?.name || integrationId}.`, 'success');
-      integrations = await apiFetch('/api/integrations').catch(() => integrations);
-      rerenderMarketplace();
+      await refreshAfterConnect();
     } else {
       showToast(`Could not connect ${intg?.name || integrationId}: ${m.error || 'unknown error'}`, 'error');
     }
@@ -1322,8 +1338,7 @@ async function handleAgentConnect(id) {
       return;
     }
     showToast(`Connected ${intg?.name || id}.`, 'success');
-    integrations = await apiFetch('/api/integrations').catch(() => integrations);
-    renderIntegrationGrid(document.getElementById('ob-body') || document.getElementById('integration-modal-body'));
+    await refreshAfterConnect();
     return;
   }
   if (res.status === 'oauth-required') {
@@ -1413,8 +1428,7 @@ function showAgentApikeyForm(id, payload) {
         return;
       }
       showToast(`Connected ${intg?.name || id}.`, 'success');
-      integrations = await apiFetch('/api/integrations').catch(() => integrations);
-      renderIntegrationGrid(document.getElementById('ob-body') || document.getElementById('integration-modal-body'));
+      await refreshAfterConnect();
     } catch (err) {
       btn.disabled = false; btn.textContent = 'Connect';
       const errBox = document.getElementById('cred-form-error');
@@ -1467,8 +1481,7 @@ function showAgentCertForm(id, certPrompt) {
 
   const closeWizard = async (toastMsg) => {
     showToast(toastMsg, 'success');
-    integrations = await apiFetch('/api/integrations').catch(() => integrations);
-    renderIntegrationGrid(document.getElementById('ob-body') || document.getElementById('integration-modal-body'));
+    await refreshAfterConnect();
   };
 
   document.getElementById('cert-skip-btn').addEventListener('click', async () => {
@@ -1590,9 +1603,9 @@ async function showCredForm(id) {
         body: JSON.stringify(creds),
       });
       if (intg) intg.connected = true;
-      // Refresh full state from server (reflects validation outcome)
-      try { integrations = await apiFetch('/api/integrations'); } catch {}
-      renderIntegrationGrid(document.getElementById('ob-body') || document.getElementById('integration-modal-body'));
+      // Refresh full state from server (reflects validation outcome) AND
+      // pull in any newly-provisioned agents.
+      await refreshAfterConnect();
       showToast(`Connected ${intg?.name || id}.`, 'success');
     } catch (err) {
       btn.disabled = false; btn.textContent = 'Connect';
