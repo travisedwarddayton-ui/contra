@@ -38,6 +38,10 @@ import {
   type AgenticLoginExtractor,
   type ExtractorContext,
 } from '../core/agentic-login/index.js';
+import {
+  rehydrateTenantBrowser,
+  persistTenantBrowser,
+} from '../core/browser-cloud/browser-state.js';
 
 const POLL_LOGIN_MS    = 1_000;
 const LOGIN_TIMEOUT_MS = 8 * 60_000;     // 8 minutes — generous for MFA / captcha
@@ -110,6 +114,15 @@ export function attachRemoteBrowserRoutes(app: Express): void {
         await context.addInitScript({ content: extractor.contextInit });
       }
       if (extractor.prepareContext) await extractor.prepareContext(context);
+
+      // Rehydrate Google / provider session cookies from prior sessions so
+      // "Sign in with Google" shows every account the user has previously
+      // used in any agentic-login window for this tenant. First run is a
+      // no-op (returns 0 injected).
+      const { injected } = await rehydrateTenantBrowser(tenantId, context);
+      if (injected > 0) {
+        console.log(`[remote-browser/start] tenant=${tenantId} rehydrated ${injected} cookies from prior sessions`);
+      }
 
       const page = await context.newPage();
       await page.setViewportSize(VIEWPORT);
@@ -337,6 +350,17 @@ async function teardown(state: SessionState): Promise<void> {
   if (state.status === 'closed') return;
   state.status = 'closed';
   try { if (state.cdp) await state.cdp.send('Page.stopScreencast').catch(() => {}); } catch { /* ignore */ }
+  // Snapshot cookies BEFORE closing the context — even on user-cancelled
+  // sessions, if they signed into a Google account the picker should
+  // remember it on next time.
+  try {
+    const { saved } = await persistTenantBrowser(state.tenantId, state.page.context());
+    if (saved > 0) {
+      console.log(`[remote-browser ${state.sessionId.slice(0,8)}] saved ${saved} cookies for tenant=${state.tenantId}`);
+    }
+  } catch (err: any) {
+    console.warn(`[remote-browser ${state.sessionId.slice(0,8)}] persistTenantBrowser failed: ${err?.message ?? err}`);
+  }
   try { await state.page.context().close(); } catch { /* ignore */ }
   try { await getBrowserCloud().close(state.browserSession.sessionId); } catch { /* ignore */ }
   states.delete(state.sessionId);
