@@ -21,6 +21,7 @@ import * as gmailAgent   from '../../agents/gmail/graph.js';
 import * as outlookAgent from '../../agents/outlook/graph.js';
 import * as toastAgent   from '../../agents/toast/graph.js';
 import * as gcalAgent    from '../../agents/google-calendar/graph.js';
+import * as gdriveAgent  from '../../agents/google-drive/graph.js';
 
 // ---------------------------------------------------------------------------
 // Agent dispatch table — single source of truth for "which module owns which agentId"
@@ -38,6 +39,7 @@ const AGENT_MODULES: Record<string, AgentModule> = {
   'outlook-agent': outlookAgent,
   'toast-agent':   toastAgent,
   'gcal-agent':    gcalAgent,
+  'gdrive-agent':  gdriveAgent,
 };
 
 function getAgentModule(agentId: string): AgentModule | null {

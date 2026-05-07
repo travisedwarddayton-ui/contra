@@ -1,6 +1,9 @@
 import Anthropic from '@anthropic-ai/sdk';
 import type { AgentConfig, Tool } from '../core/types.js';
 import { executeTool } from './tools.js';
+import { parseMcpToolName } from './mcp-tools.js';
+import { callToolForTenant } from '../core/agents/mcp.js';
+import type { TenantId } from '../core/types/branded.js';
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const MAX_TOOL_TURNS = 8;
@@ -105,12 +108,34 @@ export async function runAgentStream(
     const toolResults = await Promise.all(
       toolBlocks.map(async (block) => {
         console.log(`[tool-use] ${agentConfig.agentId}:${tenantId} → ${block.name}`);
-        const result = await executeTool(
-          block.name,
-          block.input as Record<string, any>,
-          tenantId,
-          personId,
-        );
+        // Names of the form `<server>__<tool>` are auto-discovered MCP
+        // tools (see agents/mcp-tools.ts). Route them through the
+        // tenant's mcporter runtime; otherwise fall through to the
+        // hand-coded executeTool path.
+        const mcp = parseMcpToolName(block.name);
+        let result: unknown;
+        try {
+          if (mcp) {
+            const raw = await callToolForTenant(
+              tenantId as TenantId,
+              mcp.server,
+              mcp.tool,
+              block.input as Record<string, unknown>,
+            );
+            result = unwrapMcpResult(raw);
+          } else {
+            result = await executeTool(
+              block.name,
+              block.input as Record<string, any>,
+              tenantId,
+              personId,
+            );
+          }
+        } catch (err: any) {
+          // Surface tool errors to the LLM as text — it can recover or
+          // explain the limitation rather than crashing the turn.
+          result = { error: err?.message ?? String(err) };
+        }
         return {
           type: 'tool_result' as const,
           tool_use_id: block.id,
@@ -123,4 +148,23 @@ export async function runAgentStream(
   }
 
   onEvent({ type: 'done', full_text: fullText });
+}
+
+/**
+ * MCP tool results come wrapped as { content: [{ type: 'text', text: '<json>' }] }.
+ * Pull the inner JSON / text out so the LLM sees clean data, not the wrapper.
+ */
+function unwrapMcpResult(raw: any): unknown {
+  if (raw && Array.isArray(raw.content)) {
+    const parts: unknown[] = [];
+    for (const part of raw.content) {
+      if (part?.type === 'text' && typeof part.text === 'string') {
+        try { parts.push(JSON.parse(part.text)); }
+        catch { parts.push(part.text); }
+      }
+    }
+    if (parts.length === 1) return parts[0];
+    if (parts.length > 1)   return parts;
+  }
+  return raw;
 }

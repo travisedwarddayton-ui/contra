@@ -107,7 +107,13 @@ export const INTEGRATION_CATALOG: IntegrationMeta[] = [
     name: 'Google Drive',
     icon: '📁',
     description: 'Invoices, menus, supplier contracts — searchable document store.',
-    authType: 'oauth2',
+    // Connection handled by gdrive-agent + self-hosted mcp-google-drive.
+    // Reuses the tenant's Google OAuth token from sign-in (drive.readonly
+    // scope added via /auth/google?mode=add-google-service&service=drive).
+    // Once connected, the chat agent's MCP-tool auto-discovery exposes
+    // google_drive__list_files / search_files / get_file / download_file
+    // directly to the LLM — self-service queries work end-to-end.
+    authType: 'agent',
     category: 'docs',
     comingSoon: false,
     onboardingComplexity: 'instant',

@@ -45,6 +45,7 @@ import * as gmailAgent   from './agents/gmail/graph.js';
 import * as outlookAgent from './agents/outlook/graph.js';
 import * as toastAgent   from './agents/toast/graph.js';
 import * as gcalAgent    from './agents/google-calendar/graph.js';
+import * as gdriveAgent  from './agents/google-drive/graph.js';
 import {
   enqueueJob,
   scheduleRecurring,
@@ -76,6 +77,7 @@ import { getOnboardingState, saveOrgSetup, markComplete } from './onboarding/sto
 import { getAgentList, getAgentConfig } from './agents/registry.js';
 import { runAgentStream } from './agents/loop.js';
 import { getToolsForIntegrations } from './agents/tools.js';
+import { discoverTenantMcpTools } from './agents/mcp-tools.js';
 import { provisionAgents } from './agents/provisioner.js';
 import { syncIntegrationBackground } from './integrations/sync.js';
 
@@ -495,6 +497,31 @@ app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
     }
   }
 
+  // ---- Google Drive (leverages existing tenant Google OAuth) --------------
+  if (id === 'google_drive') {
+    try {
+      const result = await gdriveAgent.invokeConnect(tenantId);
+      if (result.status === 'connected') {
+        registerTenantWorkers(tenantId);
+        await scheduleRecurring(
+          tenantId,
+          QUEUE_REFRESH,
+          { tenantId, agentId: gdriveAgent.GDRIVE_AGENT_ID, workflow: 'refresh', integrationId: 'google_drive' },
+          { every: 15 * 60 * 1000 },
+          `tenant:${tenantId}:google_drive:refresh`,
+        );
+        await enqueueJob(tenantId, QUEUE_REFRESH, {
+          tenantId, agentId: gdriveAgent.GDRIVE_AGENT_ID, workflow: 'refresh', integrationId: 'google_drive',
+        });
+        await connectIntegration(tenantId, 'google_drive', {});
+      }
+      return res.json(result);
+    } catch (err: any) {
+      console.error(`[api/integrations/google_drive/connect]`, err.message);
+      return res.status(500).json({ error: err.message || 'Connect failed' });
+    }
+  }
+
   // ---- Google Calendar (leverages existing tenant Google OAuth) -----------
   if (id === 'google_calendar') {
     try {
@@ -796,6 +823,9 @@ app.delete('/api/integrations/:id', requireAuthApi, async (req, res) => {
     } else if (id === 'toast') {
       await drainQueueForTenant(branded, QUEUE_REFRESH, (p) => p.integrationId === 'toast');
       await toastAgent.invokeDisconnect(branded);
+    } else if (id === 'google_drive') {
+      await drainQueueForTenant(branded, QUEUE_REFRESH, (p) => p.integrationId === 'google_drive');
+      await gdriveAgent.invokeDisconnect(branded);
     } else if (id === 'google_calendar') {
       await drainQueueForTenant(branded, QUEUE_REFRESH, (p) => p.integrationId === 'google_calendar');
       await gcalAgent.invokeDisconnect(branded);
@@ -1053,7 +1083,17 @@ app.post('/api/chat', requireAuthApi, async (req, res) => {
     }
 
     const tenant = await getTenant(tenantId);
-    const tools = getToolsForIntegrations(tenant?.connectedIntegrations ?? []);
+    // Combined tool surface: hand-coded LLM tools (live_inbox, get_sales_summary,
+    // …) + everything the tenant's MCP servers expose (gmail__search_messages,
+    // toast__list_orders, google_drive__list_files, …). New integrations
+    // earn chat-callable tools the moment their MCP server is registered —
+    // no edits to agents/tools.ts.
+    const [handCoded, mcp] = await Promise.all([
+      Promise.resolve(getToolsForIntegrations(tenant?.connectedIntegrations ?? [])),
+      discoverTenantMcpTools(tenantId as any).catch(() => []),
+    ]);
+    const tools = [...handCoded, ...mcp];
+    console.log(`[api/chat] ${agentId}:${tenantId} — ${handCoded.length} hand-coded + ${mcp.length} MCP tool(s)`);
 
     await runAgentStream(agentConfig, tools, message, history, tenantId, personId, send);
   } catch (err: any) {
