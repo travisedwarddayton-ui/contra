@@ -828,6 +828,103 @@ html, body { height: 100%; font-family: var(--font); font-size: 14px; }
 .integration-row-status { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
 .integration-row-status.ok { color: #16a34a; }
 
+/* ─── Drive: Document Chat (3-pane) ──────────────────────────────────────── */
+.docchat-view {
+  display: grid;
+  grid-template-columns: 280px 1fr 380px;
+  height: 100%;
+  overflow: hidden;
+}
+.docchat-files-panel {
+  display: flex; flex-direction: column;
+  border-right: 1px solid var(--border);
+  background: #fafafa;
+  min-height: 0; overflow: hidden;
+}
+.docchat-files-header {
+  padding: 12px 12px 8px; border-bottom: 1px solid var(--border); flex-shrink: 0;
+}
+.docchat-search {
+  width: 100%; padding: 8px 10px; font-size: 13px;
+  border: 1px solid var(--border); border-radius: 6px;
+  background: #fff; outline: none;
+}
+.docchat-search:focus { border-color: var(--accent); }
+.docchat-files-list {
+  flex: 1 1 0; overflow-y: auto; padding: 6px 0;
+}
+.docchat-files-loading, .docchat-files-empty {
+  padding: 14px 16px; font-size: 12px; color: #888; text-align: center;
+}
+.docchat-file-row {
+  display: flex; align-items: center; gap: 10px;
+  width: 100%; padding: 8px 12px; background: transparent;
+  border: 0; cursor: pointer; text-align: left;
+}
+.docchat-file-row:hover { background: #f0f0f7; }
+.docchat-file-icon { font-size: 16px; flex-shrink: 0; }
+.docchat-file-meta { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.docchat-file-name { font-size: 13px; color: #111; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.docchat-file-sub  { font-size: 11px; color: #888; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.docchat-open-files {
+  border-top: 1px solid var(--border);
+  background: #fff; flex-shrink: 0; max-height: 30%; overflow-y: auto;
+}
+.docchat-open-header { padding: 8px 12px 4px; font-size: 11px; color: #888; font-weight: 600; letter-spacing: .4px; text-transform: uppercase; }
+.docchat-open-row {
+  display: flex; align-items: center; gap: 8px; padding: 6px 10px 6px 12px;
+  cursor: pointer; border-left: 3px solid transparent;
+}
+.docchat-open-row.active { background: #eef2ff; border-left-color: var(--accent); }
+.docchat-open-row:hover:not(.active) { background: #f6f6ff; }
+.docchat-open-name { flex: 1 1 0; min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.docchat-open-close { background: transparent; border: 0; cursor: pointer; color: #888; font-size: 13px; padding: 2px 4px; border-radius: 4px; }
+.docchat-open-close:hover { background: #fee; color: #b91c1c; }
+
+.docchat-viewer-panel {
+  display: flex; flex-direction: column;
+  background: #fff;
+  min-height: 0; overflow: hidden;
+}
+.docchat-viewer-empty {
+  flex: 1 1 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 40px;
+}
+.docchat-viewer-toolbar {
+  padding: 10px 16px; border-bottom: 1px solid var(--border); flex-shrink: 0;
+  display: flex; align-items: center; gap: 10px;
+}
+.docchat-viewer-name { font-size: 13px; font-weight: 600; color: #111; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.docchat-viewer-frame { flex: 1 1 0; width: 100%; border: 0; background: #2a2a36; }
+.docchat-viewer-image-wrap, .docchat-viewer-text-wrap { flex: 1 1 0; overflow: auto; background: #fafafa; }
+.docchat-viewer-image { display: block; max-width: 100%; max-height: 100%; margin: 16px auto; }
+.docchat-viewer-text {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px; line-height: 1.55;
+  padding: 16px 20px;
+  white-space: pre-wrap; word-break: break-word;
+  margin: 0; color: #111;
+}
+
+.docchat-chat-panel {
+  display: flex; flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: #fff;
+  min-height: 0; overflow: hidden;
+}
+.docchat-chat-header {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px; font-weight: 600; color: #888; letter-spacing: .4px; text-transform: uppercase;
+  flex-shrink: 0;
+}
+.docchat-chat-panel .chat-messages { flex: 1 1 0; overflow-y: auto; padding: 16px; }
+.docchat-chat-panel .chat-input-area { border-top: 1px solid var(--border); padding: 10px 12px; flex-shrink: 0; }
+
+@media (max-width: 1100px) {
+  .docchat-view { grid-template-columns: 240px 1fr 320px; }
+}
+
 /* ─── Email agent view ───────────────────────────────────────────────────── */
 .email-agent-view {
   display: flex;

@@ -11,6 +11,7 @@ import {
   attachRemoteBrowserRoutes,
   attachRemoteBrowserWs,
 } from './server/remote-browser.js';
+import { attachDocumentChatRoutes } from './server/document-chat.js';
 import { registerExtractor } from './core/agentic-login/index.js';
 import { holdedExtractor } from './core/agentic-login/holded.js';
 import { toastExtractor }  from './core/agentic-login/toast.js';
@@ -467,6 +468,11 @@ app.delete('/api/integrations/holded/cert', requireAuthApi, async (req, res) => 
 // server/remote-browser.ts; the boot wires the WebSocketServer at the end
 // of this file.
 attachRemoteBrowserRoutes(app);
+
+// Document Chat (Drive): three-pane file viewer + chat-with-open-files.
+// See server/document-chat.ts for the routes (files list/search, raw bytes,
+// extracted text, and the chat SSE endpoint with prompt-cached file context).
+attachDocumentChatRoutes(app);
 
 app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
   const { id } = req.params;

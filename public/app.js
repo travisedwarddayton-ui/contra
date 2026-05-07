@@ -108,10 +108,319 @@ function openAgent(agentId) {
 
   if (agentId === 'email') {
     renderEmailAgentView();
+  } else if (agentId === 'google_drive') {
+    renderDocumentChatView();
   } else {
     renderChatView();
     if (activeAgent.autoBrief) handleSend(activeAgent.autoBrief, true);
   }
+}
+
+/* ─── Drive agent: Document Chat (3-pane file viewer + chat-with-doc) ──── */
+let driveOpenFiles = [];           // [{ id, name, mimeType, ... }]
+let driveActiveFileId = null;      // which file the viewer is currently showing
+let driveChatHistory = [];         // Anthropic-shaped { role, content }
+
+function renderDocumentChatView() {
+  driveOpenFiles = [];
+  driveActiveFileId = null;
+  driveChatHistory = [];
+  const main = document.getElementById('main-area');
+  main.innerHTML = `
+    <div class="docchat-view">
+      <div class="docchat-files-panel">
+        <div class="docchat-files-header">
+          <input type="search" class="docchat-search" id="docchat-search"
+                 placeholder="Search Drive — name or content…" autocomplete="off" />
+        </div>
+        <div class="docchat-files-list" id="docchat-files-list">
+          <div class="docchat-files-loading">Loading recent files…</div>
+        </div>
+        <div class="docchat-open-files" id="docchat-open-files"></div>
+      </div>
+      <div class="docchat-viewer-panel" id="docchat-viewer-panel">
+        <div class="docchat-viewer-empty">
+          <div style="font-size:36px;margin-bottom:8px">📁</div>
+          <div style="font-weight:600">Document Chat</div>
+          <div style="font-size:13px;color:#666;margin-top:6px;max-width:340px;line-height:1.5">
+            Pick a file on the left to render it here. Open multiple — the chat on the right has every open file in context with prompt-caching, so you can summarize, compare, extract clauses, or ask anything.
+          </div>
+        </div>
+      </div>
+      <div class="docchat-chat-panel">
+        <div class="docchat-chat-header">Drive · ask anything</div>
+        <div class="chat-messages" id="docchat-messages"></div>
+        <div class="chat-input-area">
+          <div class="chat-input-row">
+            <textarea class="chat-textarea" id="docchat-input" rows="1"
+              placeholder="Open a file, then ask about it…"></textarea>
+            <button class="btn-send" id="docchat-send" disabled>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="22" y1="2" x2="11" y2="13"></line>
+                <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+  loadDriveFiles();
+
+  // Search — debounced.
+  const search = document.getElementById('docchat-search');
+  let searchTimer = null;
+  search.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    const q = search.value.trim();
+    searchTimer = setTimeout(() => loadDriveFiles(q), 220);
+  });
+
+  // Chat input — same UX pattern as the existing chat.
+  const ta  = document.getElementById('docchat-input');
+  const btn = document.getElementById('docchat-send');
+  const sync = () => {
+    btn.disabled = ta.value.trim().length === 0;
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight, 180) + 'px';
+  };
+  ta.addEventListener('input', sync);
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendDocumentChat(); }
+  });
+  btn.addEventListener('click', () => sendDocumentChat());
+  sync();
+}
+
+async function loadDriveFiles(query) {
+  const list = document.getElementById('docchat-files-list');
+  if (!list) return;
+  list.innerHTML = '<div class="docchat-files-loading">Loading…</div>';
+  try {
+    const url = query
+      ? `/api/agents/google_drive/files/search?q=${encodeURIComponent(query)}`
+      : '/api/agents/google_drive/files/recent?limit=40';
+    const data = await apiFetch(url);
+    if (!data.files?.length) {
+      list.innerHTML = `<div class="docchat-files-empty">${query ? 'No files match.' : 'No recent files.'}</div>`;
+      return;
+    }
+    list.innerHTML = data.files.map(f => `
+      <button class="docchat-file-row" data-id="${esc(f.id)}" data-name="${esc(f.name)}" data-mime="${esc(f.mimeType || '')}">
+        <span class="docchat-file-icon">${mimeIcon(f.mimeType)}</span>
+        <span class="docchat-file-meta">
+          <span class="docchat-file-name">${esc(f.name)}</span>
+          <span class="docchat-file-sub">${formatMime(f.mimeType)} · ${relativeTime(f.modifiedTime)}</span>
+        </span>
+      </button>
+    `).join('');
+    list.querySelectorAll('.docchat-file-row').forEach(el => {
+      el.addEventListener('click', () => openDriveFile({
+        id:       el.dataset.id,
+        name:     el.dataset.name,
+        mimeType: el.dataset.mime,
+      }));
+    });
+  } catch (err) {
+    list.innerHTML = `<div class="docchat-files-empty" style="color:#b91c1c">${esc(err.message)}</div>`;
+  }
+}
+
+function openDriveFile(file) {
+  if (!driveOpenFiles.find(f => f.id === file.id)) {
+    driveOpenFiles.push(file);
+  }
+  driveActiveFileId = file.id;
+  renderViewer();
+  renderOpenFilesStrip();
+  // Update placeholder hint
+  const ta = document.getElementById('docchat-input');
+  if (ta) ta.placeholder = driveOpenFiles.length === 1
+    ? `Ask about "${file.name}"…`
+    : `Ask about your ${driveOpenFiles.length} open files…`;
+}
+
+function closeDriveFile(fileId) {
+  driveOpenFiles = driveOpenFiles.filter(f => f.id !== fileId);
+  if (driveActiveFileId === fileId) {
+    driveActiveFileId = driveOpenFiles[0]?.id ?? null;
+  }
+  renderViewer();
+  renderOpenFilesStrip();
+}
+
+function renderOpenFilesStrip() {
+  const strip = document.getElementById('docchat-open-files');
+  if (!strip) return;
+  if (driveOpenFiles.length === 0) { strip.innerHTML = ''; return; }
+  strip.innerHTML = `
+    <div class="docchat-open-header">Open in chat (${driveOpenFiles.length})</div>
+    ${driveOpenFiles.map(f => `
+      <div class="docchat-open-row${f.id === driveActiveFileId ? ' active' : ''}" data-id="${esc(f.id)}">
+        <span class="docchat-file-icon">${mimeIcon(f.mimeType)}</span>
+        <span class="docchat-open-name" title="${esc(f.name)}">${esc(f.name)}</span>
+        <button class="docchat-open-close" data-action="close" data-id="${esc(f.id)}" title="Remove from chat">✕</button>
+      </div>
+    `).join('')}
+  `;
+  strip.querySelectorAll('.docchat-open-row').forEach(el => {
+    el.addEventListener('click', (e) => {
+      if (e.target.dataset.action === 'close') {
+        e.stopPropagation();
+        closeDriveFile(e.target.dataset.id);
+      } else {
+        driveActiveFileId = el.dataset.id;
+        renderViewer();
+        renderOpenFilesStrip();
+      }
+    });
+  });
+}
+
+function renderViewer() {
+  const panel = document.getElementById('docchat-viewer-panel');
+  if (!panel) return;
+  if (!driveActiveFileId) {
+    panel.innerHTML = `
+      <div class="docchat-viewer-empty">
+        <div style="font-size:36px;margin-bottom:8px">📁</div>
+        <div style="font-weight:600">Document Chat</div>
+        <div style="font-size:13px;color:#666;margin-top:6px;max-width:340px;line-height:1.5">
+          Pick a file on the left to render it here.
+        </div>
+      </div>`;
+    return;
+  }
+  const file = driveOpenFiles.find(f => f.id === driveActiveFileId);
+  if (!file) return;
+  const mime = file.mimeType || '';
+  const rawUrl = `/api/agents/google_drive/files/${encodeURIComponent(file.id)}/raw`;
+  // Three render strategies:
+  //   PDF (also Google Docs/Sheets/Slides — server exports them to PDF for /raw)
+  //   Image (jpg/png/gif/svg)
+  //   Text fallback — fetch /text and render in a <pre>
+  if (mime === 'application/pdf' || mime.startsWith('application/vnd.google-apps.')) {
+    panel.innerHTML = `
+      <div class="docchat-viewer-toolbar">
+        <span class="docchat-viewer-name">${esc(file.name)}</span>
+      </div>
+      <iframe class="docchat-viewer-frame" src="${rawUrl}" title="${esc(file.name)}"></iframe>
+    `;
+  } else if (mime.startsWith('image/')) {
+    panel.innerHTML = `
+      <div class="docchat-viewer-toolbar">
+        <span class="docchat-viewer-name">${esc(file.name)}</span>
+      </div>
+      <div class="docchat-viewer-image-wrap">
+        <img class="docchat-viewer-image" src="${rawUrl}" alt="${esc(file.name)}" />
+      </div>
+    `;
+  } else {
+    panel.innerHTML = `
+      <div class="docchat-viewer-toolbar">
+        <span class="docchat-viewer-name">${esc(file.name)}</span>
+      </div>
+      <div class="docchat-viewer-text-wrap">
+        <pre class="docchat-viewer-text" id="docchat-viewer-text">Loading…</pre>
+      </div>
+    `;
+    apiFetch(`/api/agents/google_drive/files/${encodeURIComponent(file.id)}/text`)
+      .then(r => {
+        const el = document.getElementById('docchat-viewer-text');
+        if (!el) return;
+        el.textContent = r.ok ? r.text : (r.reason || 'Could not extract text.');
+      })
+      .catch(err => {
+        const el = document.getElementById('docchat-viewer-text');
+        if (el) el.textContent = err.message;
+      });
+  }
+}
+
+async function sendDocumentChat() {
+  const ta = document.getElementById('docchat-input');
+  const msg = ta.value.trim();
+  if (!msg) return;
+  ta.value = ''; ta.style.height = 'auto';
+  document.getElementById('docchat-send').disabled = true;
+
+  appendDocChatMessage('user', msg);
+  driveChatHistory.push({ role: 'user', content: msg });
+
+  const assistantBubble = appendDocChatMessage('assistant', '');
+  let assistantText = '';
+
+  const res = await fetch('/api/agents/google_drive/chat', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      message: msg,
+      history: driveChatHistory.slice(0, -1),
+      openFileIds: driveOpenFiles.map(f => f.id),
+    }),
+  });
+  if (!res.ok || !res.body) {
+    assistantBubble.textContent = 'Chat failed.';
+    return;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const events = buffer.split('\n\n');
+    buffer = events.pop() ?? '';
+    for (const ev of events) {
+      const line = ev.trim();
+      if (!line.startsWith('data:')) continue;
+      try {
+        const data = JSON.parse(line.slice(5).trim());
+        if (data.type === 'text_delta') {
+          assistantText += data.delta;
+          assistantBubble.textContent = assistantText;
+        } else if (data.type === 'error') {
+          assistantBubble.textContent = `Error: ${data.message}`;
+        }
+      } catch {}
+    }
+  }
+  driveChatHistory.push({ role: 'assistant', content: assistantText });
+}
+
+function appendDocChatMessage(role, text) {
+  const list = document.getElementById('docchat-messages');
+  const bubble = document.createElement('div');
+  bubble.className = `chat-bubble chat-bubble-${role}`;
+  bubble.textContent = text;
+  list.appendChild(bubble);
+  list.scrollTop = list.scrollHeight;
+  return bubble;
+}
+
+function mimeIcon(mime = '') {
+  if (mime === 'application/pdf')                                   return '📄';
+  if (mime === 'application/vnd.google-apps.document')              return '📝';
+  if (mime === 'application/vnd.google-apps.spreadsheet')           return '📊';
+  if (mime === 'application/vnd.google-apps.presentation')          return '📈';
+  if (mime === 'application/vnd.google-apps.folder')                return '📁';
+  if (mime.startsWith('image/'))                                     return '🖼';
+  if (mime.startsWith('video/'))                                     return '🎬';
+  if (mime.startsWith('audio/'))                                     return '🎵';
+  if (mime.startsWith('text/'))                                      return '📃';
+  return '📎';
+}
+
+function formatMime(mime = '') {
+  if (mime === 'application/pdf')                                   return 'PDF';
+  if (mime === 'application/vnd.google-apps.document')              return 'Google Doc';
+  if (mime === 'application/vnd.google-apps.spreadsheet')           return 'Google Sheet';
+  if (mime === 'application/vnd.google-apps.presentation')          return 'Google Slides';
+  if (mime === 'application/vnd.google-apps.folder')                return 'Folder';
+  if (mime.startsWith('image/'))                                     return mime.replace('image/', '').toUpperCase();
+  return mime.split('/').pop()?.toUpperCase() || 'File';
 }
 
 /* ─── Email agent view ───────────────────────────────────────────────────── */
