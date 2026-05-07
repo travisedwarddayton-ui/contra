@@ -13,6 +13,14 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
       BROWSERLESS_URL: ws://browserless:3000
+    volumes:
+      # Persist per-tenant mcporter.json (MCP server registrations + OAuth
+      # access tokens). Without this, every `docker compose build contra`
+      # wipes the file because /var/contra lives in the container's
+      # writable layer. Tokens are encrypted in Mongo too — boot-time
+      # re-register will rebuild this dir from connected_integrations on
+      # cold start, but the volume avoids the round-trip on every rebuild.
+      - tenant_data:/var/contra
     depends_on:
       mongo:
         condition: service_healthy
@@ -107,3 +115,4 @@ volumes:
   mongo_data:
   falkordb_data:
   redis_data:
+  tenant_data:

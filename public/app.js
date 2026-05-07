@@ -200,7 +200,28 @@ async function loadDriveFiles(query) {
     const url = query
       ? `/api/agents/google_drive/files/search?q=${encodeURIComponent(query)}`
       : '/api/agents/google_drive/files/recent?limit=40';
-    const data = await apiFetch(url);
+    let data;
+    try {
+      data = await apiFetch(url);
+    } catch (err) {
+      // 409 → Drive not registered (mcporter.json missing). Render a
+      // one-click reconnect rather than a raw error.
+      if (err.status === 409 && err.body?.error === 'drive_not_registered') {
+        list.innerHTML = `
+          <div class="docchat-files-empty" style="padding:24px;text-align:center">
+            <div style="font-size:13px;color:#444;margin-bottom:10px;line-height:1.5">${esc(err.body.message)}</div>
+            <button class="btn btn-primary btn-sm" id="docchat-reconnect">Reconnect Drive</button>
+          </div>`;
+        document.getElementById('docchat-reconnect')?.addEventListener('click', async () => {
+          try {
+            await apiFetch(err.body.reconnectPath, { method: 'POST' });
+            loadDriveFiles(query);
+          } catch (e) { alert('Reconnect failed: ' + e.message); }
+        });
+        return;
+      }
+      throw err;
+    }
     if (!data.files?.length) {
       list.innerHTML = `<div class="docchat-files-empty">${query ? 'No files match.' : 'No recent files.'}</div>`;
       return;
@@ -2032,7 +2053,12 @@ async function apiFetch(url, opts = {}) {
   if (res.status === 401) { location.href = '/'; throw new Error('Unauthorized'); }
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new Error(body.error || `HTTP ${res.status}`);
+    // Preserve status + body on the error so callers (e.g. document-chat
+    // file list handling 409 → drive_not_registered) can branch.
+    const err = new Error(body.error || body.message || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.body   = body;
+    throw err;
   }
   return res.json();
 }

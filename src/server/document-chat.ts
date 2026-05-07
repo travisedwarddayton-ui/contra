@@ -53,10 +53,26 @@ function unwrapMcpJson<T = unknown>(raw: any): T | null {
   return null;
 }
 
+/**
+ * Sentinel error so callers can render a "reconnect Drive" affordance
+ * instead of a raw fs ENOENT or generic 500.
+ */
+class DriveNotRegisteredError extends Error {
+  constructor() { super('drive_not_registered'); }
+}
+
 async function tenantDriveAccessToken(tenantId: TenantId): Promise<string> {
-  const cfg = await readTenantMcporterConfig(tenantId);
+  let cfg: { mcpServers?: Record<string, any> };
+  try {
+    cfg = await readTenantMcporterConfig(tenantId);
+  } catch (err: any) {
+    // ENOENT = mcporter.json never written for this tenant; treat as
+    // "not registered" rather than a server fault.
+    if (err?.code === 'ENOENT') throw new DriveNotRegisteredError();
+    throw err;
+  }
   const tok = (cfg.mcpServers?.[GDRIVE_SERVER] as any)?.env?.GDRIVE_ACCESS_TOKEN as string | undefined;
-  if (!tok) throw new Error('Google Drive is not connected for this tenant.');
+  if (!tok) throw new DriveNotRegisteredError();
   return tok;
 }
 
@@ -199,9 +215,13 @@ export function attachDocumentChatRoutes(app: Express): void {
     catch { return res.status(401).json({ error: 'Unauthorized' }); }
     const limit = Math.min(Number(req.query.limit) || 30, 100);
     try {
+      // Cheap pre-flight: confirms mcporter.json + token before we hand
+      // off to mcporter (which would surface a vague stdio error).
+      await tenantDriveAccessToken(tenantId);
       const raw = await callToolForTenant(tenantId, GDRIVE_SERVER, 'list_files', { limit });
       return res.json({ files: unwrapMcpJson<any[]>(raw) ?? [] });
     } catch (err: any) {
+      if (err instanceof DriveNotRegisteredError) return res.status(409).json(driveNotRegisteredBody());
       return res.status(500).json({ error: err?.message ?? 'Failed to list files' });
     }
   });
@@ -221,9 +241,11 @@ export function attachDocumentChatRoutes(app: Express): void {
       ? `${q} and trashed = false`
       : `(name contains '${q.replace(/'/g, "\\'")}' or fullText contains '${q.replace(/'/g, "\\'")}') and trashed = false`;
     try {
+      await tenantDriveAccessToken(tenantId);
       const raw = await callToolForTenant(tenantId, GDRIVE_SERVER, 'search_files', { query, limit: 50 });
       return res.json({ files: unwrapMcpJson<any[]>(raw) ?? [] });
     } catch (err: any) {
+      if (err instanceof DriveNotRegisteredError) return res.status(409).json(driveNotRegisteredBody());
       return res.status(500).json({ error: err?.message ?? 'Search failed' });
     }
   });
@@ -335,4 +357,13 @@ export function attachDocumentChatRoutes(app: Express): void {
 
 function escapeXmlAttr(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function driveNotRegisteredBody() {
+  return {
+    error:    'drive_not_registered',
+    message:  'Google Drive isn\'t registered for this tenant yet (or the token cache was wiped).',
+    next:     'Click Reconnect — Contra will refresh your Google token and re-register Drive without re-OAuth.',
+    reconnectPath: '/api/integrations/google_drive/connect',
+  };
 }

@@ -54,6 +54,7 @@ import {
   QUEUE_REFRESH,
 } from './core/queue/index.js';
 import { registerTenantWorkers, bootstrapAllTenantWorkers } from './core/agents/workers.js';
+import { reregisterMcpServersForAllTenants } from './core/agents/reregister.js';
 import { personsCol } from './core/db/mongo.js';
 import {
   exchangeCode as exchangeOAuthCode,
@@ -1234,6 +1235,14 @@ async function start() {
     // flag to decide whether to use this flow vs OAuth/credentials.
     registerExtractor(holdedExtractor);
     registerExtractor(toastExtractor);
+    // Reconcile MCP server registrations against the truth in Mongo.
+    // mcporter.json on disk can drift (fresh container, lost volume,
+    // manual reset); this rebuilds entries for every connected integration
+    // so chat-time MCP-tool discovery sees the full surface from cold start.
+    // Fire-and-forget so a slow OAuth refresh doesn't block boot.
+    reregisterMcpServersForAllTenants().catch((err) => {
+      console.error('[contra] re-register failed:', err?.message ?? err);
+    });
     console.log(`[contra] BUILD_HASH=${BUILD_HASH}`);
 
     // Switch from app.listen() to http.createServer() so we can attach a
