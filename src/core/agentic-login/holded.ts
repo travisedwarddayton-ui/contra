@@ -22,7 +22,7 @@
 import type { Page } from 'playwright-core';
 import type { AgenticLoginExtractor, ExtractorContext } from './types.js';
 import { saveCredentials } from '../integration-credentials.js';
-import { markConnected } from '../../integrations/registry.js';
+import { connectIntegration } from '../../integrations/registry.js';
 import { enqueueJob, scheduleRecurring, QUEUE_REFRESH } from '../queue/index.js';
 import { registerTenantWorkers } from '../agents/workers.js';
 import * as holdedAgent from '../../agents/holded/graph.js';
@@ -134,7 +134,7 @@ export const holdedExtractor: AgenticLoginExtractor = {
     await enqueueJob(ctx.tenantId, QUEUE_REFRESH, {
       tenantId: ctx.tenantId, agentId: holdedAgent.HOLDED_AGENT_ID, workflow: 'refresh', integrationId: 'holded',
     });
-    await markConnected(ctx.tenantId, 'holded', {});
+    await connectIntegration(ctx.tenantId, 'holded', {});
   },
 };
 

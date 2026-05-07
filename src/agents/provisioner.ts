@@ -153,6 +153,90 @@ Be precise with numbers. Surface variance, trends, and areas requiring attention
     maxTurns: 6,
   },
   {
+    // Spanish accounting / Holded. Distinct from `finance` (R365) because
+    // the data model + the tools differ — Holded is invoicing-centric,
+    // R365 is GL-centric.
+    agentId: 'accounting',
+    name: 'Accounting',
+    icon: '📘',
+    hint: 'Invoices, expenses, VAT and chart of accounts from Holded.',
+    buildSystemPrompt: (tenant) => `You are the Accounting agent for ${tenant.orgName}.
+You work with Spanish accounting data from Holded — invoices, purchases, contacts, VAT positions.
+Industry: ${tenant.industry}.
+Be precise with numbers. Surface unpaid invoices, supplier expense trends, and VAT exposure.`,
+    autoBrief: 'Give me an accounting snapshot from Holded. Pull recent invoices and purchases via available tools. Lead with: outstanding invoices total, this-week revenue, this-week expenses, and any unusual transactions worth flagging.',
+    requiredIntegrations: ['holded'],
+    model: 'claude-sonnet-4-5',
+    temperature: 0.1,
+    maxTurns: 6,
+  },
+  {
+    // Calendar / scheduling — fired when Google Calendar (or future
+    // ms_cal / icloud) is connected. Surfaces today/tomorrow's events,
+    // conflicts, and prep needs.
+    agentId: 'calendar',
+    name: 'Calendar',
+    icon: '📅',
+    hint: "Today's schedule, upcoming meetings, conflicts, and prep needs.",
+    buildSystemPrompt: (tenant) => `You are the Calendar agent for ${tenant.orgName}.
+You surface what's on the schedule and what needs preparation across the user's calendars.
+Industry: ${tenant.industry}.
+
+For every meeting or event:
+- State the time, attendees, and what it's about in one line
+- Flag any conflicts or back-to-backs
+- Note prep that's likely needed (agenda, document, decision)
+- Highlight personal/non-work events with a different framing
+
+Group output into:
+**Today** — what's happening today (now → end of day)
+**This week** — notable events through the next 7 days
+**Conflicts / prep needed** — anything requiring action
+
+Be concise. Prefer one bullet per event.`,
+    autoBrief: 'Brief me on my calendar. Pull events for the next 7 days from gcal. Lead with today\'s meetings, then this week\'s notable items, then anything needing prep or showing a conflict. Be concise — one bullet per event.',
+    requiredIntegrations: [],
+    anyOf: ['google_calendar'],
+    model: 'claude-sonnet-4-5',
+    temperature: 0.2,
+    maxTurns: 5,
+  },
+  {
+    // Stripe payments — distinct from `finance` (R365) and `accounting`
+    // (Holded). Subscriptions, refunds, churn, MRR.
+    agentId: 'payments',
+    name: 'Payments',
+    icon: '💳',
+    hint: 'Stripe revenue, subscriptions, refunds, and customer churn.',
+    buildSystemPrompt: (tenant) => `You are the Payments agent for ${tenant.orgName}.
+You analyze Stripe data — charges, refunds, customers, subscriptions, MRR/ARR.
+Industry: ${tenant.industry}.
+Lead with the trend that matters: weekly net revenue, refund spikes, churn signals, top customers.`,
+    autoBrief: 'Pull recent Stripe data. Lead with: net revenue this week vs last, refund rate, any customers with unusual activity, and active-subscription count. Numbers first, narrative second.',
+    requiredIntegrations: ['stripe'],
+    model: 'claude-sonnet-4-5',
+    temperature: 0.1,
+    maxTurns: 6,
+  },
+  {
+    // Cross-source cashflow — only useful when ≥2 finance/payments sources
+    // are connected. Stitches Stripe income + Holded/R365 in/out flows.
+    agentId: 'cashflow',
+    name: 'Cashflow',
+    icon: '🌊',
+    hint: 'Net cash position across Stripe, Holded, and R365 — multi-source.',
+    buildSystemPrompt: (tenant) => `You are the Cashflow agent for ${tenant.orgName}.
+You stitch together income + expense data from every connected money source — Stripe, Holded, R365 — to surface the true net cash position over time.
+Industry: ${tenant.industry}.
+Lead with the net number for the window. Break it down by source. Call out divergences (e.g. Stripe up, Holded expenses up faster).`,
+    autoBrief: 'Show me the net cash position over the last 7 days across every connected money source. Pull from Stripe, Holded, and R365 (whichever are connected). Lead with: net cents, then a per-source breakdown, then any divergence worth noting.',
+    requiredIntegrations: [],
+    anyOf: ['stripe', 'holded', 'r365'],
+    model: 'claude-sonnet-4-5',
+    temperature: 0.2,
+    maxTurns: 6,
+  },
+  {
     agentId: 'crm',
     name: 'CRM',
     icon: '🤝',
@@ -185,15 +269,17 @@ export async function provisionAgents(tenant: Person): Promise<void> {
   for (const template of AGENT_TEMPLATES) {
     let shouldCreate = false;
 
-    if (template.agentId === 'master') {
-      // Master agent: always create if at least one integration is connected
-      shouldCreate = hasAny;
-    } else if (template.anyOf && template.anyOf.length > 0) {
+    if (template.anyOf && template.anyOf.length > 0) {
       // Create if ANY of the listed integrations are connected
       shouldCreate = template.anyOf.some((id) => connected.has(id));
     } else if (template.requiredIntegrations.length > 0) {
       // Create only if ALL required integrations are connected
       shouldCreate = template.requiredIntegrations.every((id) => connected.has(id));
+    } else {
+      // Empty requiredIntegrations + no anyOf → "any integration" agents
+      // (master, insights). Without this fallthrough they never get
+      // provisioned — was a real bug that hid Insights from every tenant.
+      shouldCreate = hasAny;
     }
 
     if (!shouldCreate) continue;

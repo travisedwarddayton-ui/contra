@@ -37,7 +37,7 @@
 import type { Page } from 'playwright-core';
 import type { AgenticLoginExtractor, ExtractorContext } from './types.js';
 import { saveCredentials } from '../integration-credentials.js';
-import { markConnected } from '../../integrations/registry.js';
+import { connectIntegration } from '../../integrations/registry.js';
 import { enqueueJob, scheduleRecurring, QUEUE_REFRESH } from '../queue/index.js';
 import { registerTenantWorkers } from '../agents/workers.js';
 import * as toastAgent from '../../agents/toast/graph.js';
@@ -204,7 +204,7 @@ export const toastExtractor: AgenticLoginExtractor = {
     await enqueueJob(ctx.tenantId, QUEUE_REFRESH, {
       tenantId: ctx.tenantId, agentId: toastAgent.TOAST_AGENT_ID, workflow: 'refresh', integrationId: 'toast',
     });
-    await markConnected(ctx.tenantId, 'toast', {});
+    await connectIntegration(ctx.tenantId, 'toast', {});
   },
 };
 

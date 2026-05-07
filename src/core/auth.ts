@@ -8,7 +8,7 @@ import {
   clearAccountNeedsReauth,
   getAccountById,
 } from './email-accounts.js';
-import { markConnected } from '../integrations/registry.js';
+import { connectIntegration } from '../integrations/registry.js';
 import { syncIntegrationBackground } from '../integrations/sync.js';
 import { provisionAgents } from '../agents/provisioner.js';
 import type { PersonSession } from './types.js';
@@ -272,7 +272,7 @@ export async function handleGoogleCallback(
     // Upsert tokens on the primary Gmail account for this Google identity
     await attachGmailAccount(pending!.tenantId!, user.email, tokens, { exclusive: false });
     // Mark the target integration connected on the tenant
-    await markConnected(pending!.tenantId!, pending!.integrationId, { primaryAddress: user.email.toLowerCase() });
+    await connectIntegration(pending!.tenantId!, pending!.integrationId, { primaryAddress: user.email.toLowerCase() });
     await addConnectedIntegration(pending!.tenantId!, pending!.integrationId);
     syncIntegrationBackground(pending!.tenantId!, pending!.integrationId);
     return { mode: 'add-google-service', integrationId: pending!.integrationId, address: user.email.toLowerCase() };
@@ -399,7 +399,7 @@ async function attachGmailAccount(
     console.warn(`[auth] Registry conflict for ${address} (non-exclusive, ignoring): ${err.message}`);
   }
 
-  await markConnected(tenantId, 'gmail', {});
+  await connectIntegration(tenantId, 'gmail', {});
   await addConnectedIntegration(tenantId, 'gmail');
   await clearAccountNeedsReauth(tenantId, accountId);
 
@@ -561,7 +561,7 @@ async function attachOutlookAccount(
     console.warn(`[auth] Registry conflict for ${address} (outlook signin, ignoring): ${err.message}`);
   }
 
-  await markConnected(tenantId, 'outlook', {});
+  await connectIntegration(tenantId, 'outlook', {});
   await addConnectedIntegration(tenantId, 'outlook');
   await clearAccountNeedsReauth(tenantId, accountId);
 

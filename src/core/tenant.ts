@@ -1,5 +1,5 @@
 import { v4 as uuidv4 } from 'uuid';
-import { personsCol, initTenantMongoDb } from './db/mongo.js';
+import { personsCol, initTenantMongoDb, integrationsCol } from './db/mongo.js';
 import { initTenantGraph } from './db/graph.js';
 import { initTenantRedis } from './db/redis.js';
 import type { Person, OnboardingStatus } from './types.js';
@@ -37,8 +37,37 @@ export async function ensureAllTenantsInitialized(): Promise<void> {
     await initTenantMongoDb(t.tenantId);
     await initTenantGraph(t.tenantId);
     await initTenantRedis(t.tenantId);
+    await syncConnectedIntegrationsField(t.tenantId);
   }
   console.log(`[tenant] Re-initialized ${tenants.length} existing tenant(s) across all datastores.`);
+}
+
+/**
+ * Backfill: copy the per-tenant `connected_integrations` collection into the
+ * Person.connectedIntegrations array on the system DB. Two writes for two
+ * sources of truth that historically drifted (markConnected wrote one,
+ * addConnectedIntegration wrote the other; the wizard's connect path only
+ * called the former). Without this sync, agents like `calendar` (gated on
+ * google_calendar) never appeared because provisionAgents reads the array,
+ * not the per-tenant collection.
+ *
+ * Idempotent: $set replaces with the current list.
+ */
+async function syncConnectedIntegrationsField(tenantId: string): Promise<void> {
+  try {
+    const ic = await integrationsCol(tenantId);
+    const ids = (await ic.find({}, { projection: { integrationId: 1 } }).toArray())
+      .map((r: any) => r.integrationId)
+      .filter((id: any): id is string => typeof id === 'string')
+      .sort();
+    const pc = await personsCol();
+    await pc.updateOne(
+      { tenantId },
+      { $set: { connectedIntegrations: ids, updatedAt: new Date() } },
+    );
+  } catch (err: any) {
+    console.warn(`[tenant] backfill connectedIntegrations failed for ${tenantId}: ${err?.message ?? err}`);
+  }
 }
 
 // ---------------------------------------------------------------------------

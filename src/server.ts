@@ -68,7 +68,8 @@ import {
 } from './core/channels/openclaw-bridge.js';
 import {
   getMarketplaceView,
-  markConnected,
+  // markConnected re-exported but no direct use in server.ts (replaced by connectIntegration)
+  connectIntegration,
   markDisconnected,
 } from './integrations/registry.js';
 import { getOnboardingState, saveOrgSetup, markComplete } from './onboarding/store.js';
@@ -485,7 +486,7 @@ app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
         await enqueueJob(tenantId, QUEUE_REFRESH, {
           tenantId, agentId: outlookAgent.OUTLOOK_AGENT_ID, workflow: 'refresh', integrationId: 'outlook',
         });
-        await markConnected(tenantId, 'outlook', {});
+        await connectIntegration(tenantId, 'outlook', {});
       }
       return res.json(result);
     } catch (err: any) {
@@ -510,7 +511,7 @@ app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
         await enqueueJob(tenantId, QUEUE_REFRESH, {
           tenantId, agentId: gcalAgent.GCAL_AGENT_ID, workflow: 'refresh', integrationId: 'google_calendar',
         });
-        await markConnected(tenantId, 'google_calendar', {});
+        await connectIntegration(tenantId, 'google_calendar', {});
       }
       return res.json(result);
     } catch (err: any) {
@@ -535,7 +536,7 @@ app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
         await enqueueJob(tenantId, QUEUE_REFRESH, {
           tenantId, agentId: gmailAgent.GMAIL_AGENT_ID, workflow: 'refresh', integrationId: 'gmail',
         });
-        await markConnected(tenantId, 'gmail', {});
+        await connectIntegration(tenantId, 'gmail', {});
       }
       return res.json(result);
     } catch (err: any) {
@@ -575,7 +576,7 @@ app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
         await enqueueJob(tenantId, QUEUE_REFRESH, {
           tenantId, agentId: holdedAgent.HOLDED_AGENT_ID, workflow: 'refresh', integrationId: 'holded',
         });
-        await markConnected(tenantId, 'holded', {});
+        await connectIntegration(tenantId, 'holded', {});
         // Inline second step: prompt for an OPTIONAL Spanish digital cert.
         // The wizard renders certPrompt as a follow-on form. Skipping leaves
         // Holded connected for API-key-only operations.
@@ -651,7 +652,7 @@ app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
         workflow:      'refresh',
         integrationId: 'stripe',
       });
-      await markConnected(tenantId, 'stripe', {});
+      await connectIntegration(tenantId, 'stripe', {});
     }
 
     res.json(result);
@@ -711,7 +712,7 @@ app.get('/api/integrations/:id/oauth/callback', requireAuth, async (req, res) =>
 
     // Mark connected + start the refresh schedule
     registerTenantWorkers(tenantId);
-    await markConnected(tenantId, id, {});
+    await connectIntegration(tenantId, id, {});
     await scheduleRecurring(
       tenantId,
       QUEUE_REFRESH,
@@ -764,7 +765,7 @@ app.post('/api/integrations/:id/credentials', requireAuthApi, async (req, res) =
 
   try {
     await saveCredentials(tenantId, id, creds);
-    await markConnected(tenantId, id, {}); // never store raw creds in config
+    await connectIntegration(tenantId, id, {}); // never store raw creds in config
     syncIntegrationBackground(tenantId, id);
     res.json({ ok: true });
   } catch (err: any) {

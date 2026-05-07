@@ -336,6 +336,52 @@ export async function markConnected(
   );
 }
 
+/**
+ * Higher-level wrapper around markConnected. Use this from connect handlers
+ * (server.ts, agentic-login extractors, OAuth callbacks) instead of calling
+ * markConnected directly.
+ *
+ * Steps:
+ *   1. markConnected — record the integration on the tenant
+ *   2. provisionAgents — (re)create per-tenant agent configs based on the
+ *      now-current set of connected integrations. This is what makes a new
+ *      agent appear in the sidebar the moment a user finishes connecting
+ *      an integration (post-onboarding too — the previous code only ran
+ *      provisionAgents on /api/onboarding/complete).
+ *
+ * provisionAgents is idempotent (saveAgentConfigs upserts), so calling
+ * this on every connect is safe.
+ */
+export async function connectIntegration(
+  tenantId: string,
+  integrationId: string,
+  config: Record<string, any> = {},
+): Promise<void> {
+  // Two writes for two sources of truth that the codebase historically kept
+  // separately:
+  //   1. per-tenant `connected_integrations` collection (markConnected) —
+  //      what the marketplace API + getMarketplaceView reads
+  //   2. system-DB Person.connectedIntegrations array (addConnectedIntegration)
+  //      — what provisionAgents reads to decide which agents to create
+  // Without both, agents don't appear when an integration connects via the
+  // wizard (markConnected fires but addConnectedIntegration doesn't), which
+  // was the actual bug behind "I connected calendar but no agent appeared".
+  await markConnected(tenantId, integrationId, config);
+  // Lazy imports keep the module-load graph clean (provisioner / tenant
+  // can grow dependencies without making registry.ts pull them in
+  // transitively).
+  const [{ provisionAgents }, { getTenant, addConnectedIntegration }] = await Promise.all([
+    import('../agents/provisioner.js'),
+    import('../core/tenant.js'),
+  ]);
+  await addConnectedIntegration(tenantId, integrationId);
+  const tenant = await getTenant(tenantId);
+  if (tenant) {
+    try { await provisionAgents(tenant); }
+    catch (err: any) { console.error('[connectIntegration] provisionAgents failed:', err?.message ?? err); }
+  }
+}
+
 export async function markDisconnected(tenantId: string, integrationId: string): Promise<void> {
   const col = await integrationsCol(tenantId);
   await col.deleteOne({ integrationId });
