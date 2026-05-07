@@ -2,6 +2,7 @@ import { v4 as uuidv4 } from 'uuid';
 import type { Person, AgentConfig } from '../core/types.js';
 import { saveAgentConfigs } from './registry.js';
 import { getToolsForIntegrations } from './tools.js';
+import { INTEGRATION_CATALOG } from '../integrations/registry.js';
 
 // ---------------------------------------------------------------------------
 // Agent template definitions
@@ -309,6 +310,23 @@ export async function provisionAgents(tenant: Person): Promise<void> {
     });
   }
 
+  // ── Fallback: any connected integration not covered by a specialised
+  //    template above gets a generic agent auto-built from the catalog.
+  //    This is what makes Google Drive (and any future provider added to
+  //    INTEGRATION_CATALOG) earn a sidebar agent without editing this file.
+  //    Covered = listed in some template's requiredIntegrations OR anyOf.
+  const covered = new Set<string>();
+  for (const t of AGENT_TEMPLATES) {
+    for (const id of t.requiredIntegrations) covered.add(id);
+    for (const id of t.anyOf ?? [])           covered.add(id);
+  }
+  const uncovered = Array.from(connected).filter(id => !covered.has(id));
+  for (const id of uncovered) {
+    const meta = INTEGRATION_CATALOG.find(m => m.id === id);
+    if (!meta) continue;     // unknown integration — skip rather than guess
+    configs.push(buildFallbackAgent(tenant, meta, now));
+  }
+
   if (configs.length > 0) {
     await saveAgentConfigs(configs);
     console.log(
@@ -317,4 +335,39 @@ export async function provisionAgents(tenant: Person): Promise<void> {
   } else {
     console.log(`[provisioner] No agents to provision for tenant ${tenant.tenantId} (no integrations)`);
   }
+}
+
+/**
+ * Build a generic per-integration agent from catalog metadata. Used for any
+ * connected integration that doesn't have a hand-written specialised template.
+ *
+ * Naming + icon come straight from the catalog so the sidebar matches the
+ * provider's brand. The system prompt is generic-but-targeted so the LLM
+ * still knows which provider's tools to call. autoBrief opens with the
+ * obvious "what's here?" question every provider can answer.
+ */
+function buildFallbackAgent(tenant: Person, meta: { id: string; name: string; icon: string; description: string; category: string }, now: Date): AgentConfig {
+  const toolIds = getToolsForIntegrations(tenant.connectedIntegrations).map(t => t.name);
+  return {
+    tenantId: tenant.tenantId,
+    agentId:  meta.id,
+    name:     meta.name,
+    icon:     meta.icon,
+    hint:     meta.description,
+    systemPrompt: `You are the ${meta.name} agent for ${tenant.orgName}.
+You have access to data from ${meta.name} (${meta.description}).
+Industry: ${tenant.industry}.
+
+For every question, prefer ${meta.name}-specific tools when they\'re available.
+Lead with the most relevant data; surface anomalies, totals, and recent activity.
+If a tool returns no data, say so explicitly — never invent numbers or items.`,
+    autoBrief: `Give me a quick snapshot of what's in ${meta.name} right now. Lead with totals + recent activity, then call out anything unusual worth my attention. Be concise.`,
+    model:       'claude-sonnet-4-5',
+    temperature: 0.2,
+    maxTurns:    6,
+    toolIds,
+    active:      true,
+    createdAt:   now,
+    updatedAt:   now,
+  };
 }
