@@ -1246,9 +1246,15 @@ function startRemoteBrowserFlow(integrationId) {
   }
   popup.document.write(
     `<!DOCTYPE html><html><body style="margin:0;background:#0f0f17;color:#f5f5fa;font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh">
-       <div style="text-align:center">
-         <div style="font-size:14px;color:#888">Starting agentic-login session for ${esc(intg?.name || integrationId)}…</div>
+       <div style="text-align:center;max-width:420px;padding:24px">
+         <div style="width:40px;height:40px;margin:0 auto 16px;border:3px solid #25253a;border-top-color:#5b5bd6;border-radius:50%;animation:spin .9s linear infinite"></div>
+         <div style="font-size:15px;font-weight:600;margin-bottom:8px">Opening Holded sign-in</div>
+         <div style="font-size:13px;color:#888;line-height:1.5">
+           Contra's agent is launching a secure browser to <code style="color:#c4d4ff">app.holded.com/login</code>.
+           When it loads, sign in normally — the agent will then fetch your API key and close this window.
+         </div>
        </div>
+       <style>@keyframes spin { to { transform: rotate(360deg); } }</style>
      </body></html>`
   );
   apiFetch(`/api/integrations/${integrationId}/remote-browser/start`, { method: 'POST' })
@@ -1261,8 +1267,16 @@ function startRemoteBrowserFlow(integrationId) {
       }
     })
     .catch((err) => {
-      try { popup.close(); } catch {}
-      alert(`Could not start the connection: ${err.message}`);
+      // Render the error inside the popup itself rather than closing it +
+      // alerting — easier to copy/screenshot when reporting issues.
+      try {
+        popup.document.body.innerHTML = `
+          <div style="text-align:center;max-width:420px;padding:24px">
+            <div style="font-size:18px;color:#fca5a5;margin-bottom:8px">Couldn't start the connection</div>
+            <div style="font-size:13px;color:#aaa;line-height:1.5;font-family:ui-monospace,monospace">${esc(err.message || 'unknown error')}</div>
+            <div style="margin-top:20px"><button onclick="window.close()" style="padding:8px 16px;border-radius:6px;border:0;background:#5b5bd6;color:#fff;cursor:pointer">Close</button></div>
+          </div>`;
+      } catch { try { popup.close(); } catch {} }
     });
 
   // Listen for the popup's success/failure message.

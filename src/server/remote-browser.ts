@@ -102,8 +102,10 @@ export function attachRemoteBrowserRoutes(app: Express): void {
     try { tenantId = tenantIdFromSession(req); }
     catch { return res.status(401).json({ error: 'Unauthorized' }); }
 
+    console.log(`[remote-browser/start] tenant=${tenantId} integration=${id} — creating session`);
     try {
       const handle = await startSession({ tenantId: tenantId as any });
+      console.log(`[remote-browser/start] session=${handle.sessionId} created; navigated to Holded login`);
       const state: SessionState = {
         sessionId:     handle.sessionId,
         tenantId,
@@ -119,6 +121,7 @@ export function attachRemoteBrowserRoutes(app: Express): void {
 
       // Pipe agent-emitted status events into the SSE broadcast.
       handle.events.on('status', (s: { stage: string; message: string }) => {
+        console.log(`[remote-browser ${handle.sessionId.slice(0,8)}] status: ${s.stage} — ${s.message}`);
         broadcast(state, s);
       });
 
@@ -128,7 +131,7 @@ export function attachRemoteBrowserRoutes(app: Express): void {
         popupUrl:  `/remote-browser.html?integrationId=${encodeURIComponent(id)}&sessionId=${encodeURIComponent(handle.sessionId)}`,
       });
     } catch (err: any) {
-      console.error('[remote-browser/start]', err.message);
+      console.error(`[remote-browser/start] FAILED tenant=${tenantId} integration=${id}: ${err?.message ?? err}`);
       return res.status(500).json({ error: err.message || 'Failed to start remote browser session' });
     }
   });
@@ -187,6 +190,7 @@ export function attachRemoteBrowserWs(httpServer: HttpServer): void {
 async function onConnection(ws: WebSocket, sessionId: string): Promise<void> {
   const state = states.get(sessionId);
   if (!state) { ws.close(); return; }
+  console.log(`[remote-browser ${sessionId.slice(0,8)}] WS connected — attaching CDP screencast`);
   state.status = 'streaming';
 
   const page = state.handle.page;
@@ -195,6 +199,7 @@ async function onConnection(ws: WebSocket, sessionId: string): Promise<void> {
     cdp = await page.context().newCDPSession(page);
     state.cdp = cdp;
   } catch (err: any) {
+    console.error(`[remote-browser ${sessionId.slice(0,8)}] CDP init failed: ${err?.message ?? err}`);
     ws.close(1011, `cdp-init: ${err?.message ?? err}`);
     return;
   }
@@ -219,6 +224,7 @@ async function onConnection(ws: WebSocket, sessionId: string): Promise<void> {
     maxHeight:     800,
     everyNthFrame: 1,
   });
+  console.log(`[remote-browser ${sessionId.slice(0,8)}] screencast started (1280x800 jpeg q=70); page url=${page.url()}`);
 
   // Tell the client the page's current URL up front.
   try { ws.send(JSON.stringify({ type: 'navigated', url: page.url() })); } catch { /* ignore */ }

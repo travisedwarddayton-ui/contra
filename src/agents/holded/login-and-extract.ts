@@ -62,10 +62,16 @@ export async function startSession(opts: { tenantId: TenantId }): Promise<Holded
   const contexts = session.browser.contexts();
   const context = contexts[0] ?? await session.browser.newContext();
   const page = await context.newPage();
-  await page.goto(HOLDED_LOGIN_URL, { waitUntil: 'domcontentloaded' });
+  // Match the client canvas (public/remote-browser.html) so frames don't get
+  // letterboxed or stretched. Browserless's default is smaller and renders
+  // weirdly on Holded's responsive layout.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  // Holded is a SPA — DOM-ready alone fires before the form is interactive.
+  // Use 'load' so the user sees the actual rendered login page.
+  await page.goto(HOLDED_LOGIN_URL, { waitUntil: 'load', timeout: 30_000 });
 
   const events = new EventEmitter();
-  events.emit('status', { stage: 'awaiting-login', message: 'Sign in to Holded — captcha or 2FA prompts will appear here in this browser.' });
+  events.emit('status', { stage: 'awaiting-login', message: 'Sign in to Holded in this window — your password is typed directly into Holded, never seen by Contra.' });
 
   return {
     sessionId: session.sessionId,

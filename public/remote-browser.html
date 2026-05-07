@@ -9,15 +9,20 @@
     html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
     .wrap { display: flex; flex-direction: column; height: 100vh; }
     .topbar {
-      padding: 8px 16px; display: flex; align-items: center; gap: 12px;
+      padding: 10px 16px; display: flex; align-items: center; gap: 12px;
       background: var(--panel); border-bottom: 1px solid #25253a;
       flex-shrink: 0;
     }
-    .topbar .logo { font-weight: 700; color: var(--accent); }
-    .topbar .url  { flex: 1; font-size: 12px; color: var(--muted); font-family: ui-monospace, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .topbar .logo { font-weight: 700; color: var(--accent); font-size: 12px; flex-shrink: 0; }
+    .topbar .lock { color: #6ee7b7; font-size: 14px; flex-shrink: 0; }
+    .topbar .url  {
+      flex: 1; font-size: 13px; color: #c4d4ff; font-family: ui-monospace, monospace;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      background: #0b0b14; padding: 4px 10px; border-radius: 6px; border: 1px solid #25253a;
+    }
     .topbar .status-pill {
       font-size: 11px; padding: 4px 10px; border-radius: 999px;
-      background: #252538; color: var(--muted);
+      background: #252538; color: var(--muted); flex-shrink: 0;
     }
     .topbar .status-pill.ok    { background: #1b3a2f; color: #6ee7b7; }
     .topbar .status-pill.work  { background: #2c2c4a; color: #c4b5fd; }
@@ -55,15 +60,17 @@
 <body>
   <div class="wrap">
     <div class="topbar">
-      <div class="logo">Contra · agentic login</div>
-      <div class="url" id="url-bar">Connecting to Holded…</div>
+      <div class="logo">Contra · agent</div>
+      <div class="lock" title="This is the real Holded site, rendered through Contra">🔒</div>
+      <div class="url" id="url-bar">Loading https://app.holded.com/login …</div>
       <div class="status-pill" id="status-pill">starting</div>
     </div>
     <div class="frame-area" id="frame-area">
       <canvas id="screen" width="1280" height="800" tabindex="0"></canvas>
       <div class="overlay" id="loading-overlay">
         <div class="spinner"></div>
-        <div>Starting browser session…</div>
+        <div style="font-size:14px"><strong>Loading Holded sign-in page</strong></div>
+        <div id="loading-detail" style="font-size:12px;color:#888">Connecting to https://app.holded.com…</div>
       </div>
     </div>
     <div class="status-bar">
@@ -123,10 +130,11 @@
 
     // ── Stream (WS) ──────────────────────────────────────────────────────
     let ws;
+    const loadingDetail = document.getElementById('loading-detail');
     const connectWs = () => {
       ws = new WebSocket(wsUrl);
       ws.onopen = () => {
-        // Hide loader once the WS is open; first frame flips it off.
+        if (loadingDetail) loadingDetail.textContent = 'Connected — waiting for Holded to render…';
       };
       ws.onmessage = (ev) => {
         let m;
@@ -139,11 +147,25 @@
         }
       };
       ws.onclose = () => {
-        // Server closes the WS when the session is fully torn down.
+        // If the WS closes before any frame, surface a clear error.
+        if (!overlay.classList.contains('hidden')) {
+          if (loadingDetail) loadingDetail.textContent = 'Connection closed before the page rendered. Try again.';
+        }
       };
-      ws.onerror = () => {};
+      ws.onerror = () => {
+        if (loadingDetail) loadingDetail.textContent = 'Stream connection error — check your network.';
+      };
     };
     connectWs();
+
+    // If we still haven't received a frame after 8 s, surface a clear hint.
+    // (Holded usually renders well under 5 s — a longer wait means something
+    // upstream is wrong, not just slow.)
+    setTimeout(() => {
+      if (!overlay.classList.contains('hidden') && loadingDetail) {
+        loadingDetail.textContent = 'Still loading — Holded\'s sign-in page is taking longer than usual.';
+      }
+    }, 8000);
 
     function paintFrame(b64, meta) {
       const img = new Image();
