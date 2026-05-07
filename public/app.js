@@ -110,10 +110,324 @@ function openAgent(agentId) {
     renderEmailAgentView();
   } else if (agentId === 'google_drive') {
     renderDocumentChatView();
+  } else if (agentId === 'calendar') {
+    renderCalendarAgentView();
   } else {
     renderChatView();
     if (activeAgent.autoBrief) handleSend(activeAgent.autoBrief, true);
   }
+}
+
+/* ─── Calendar agent: 3-pane week grid + email-aware chat ──────────────── */
+let calWeekStart = startOfWeek(new Date());
+let calEvents = [];
+let calChatHistory = [];
+let calSelectedEventId = null;
+
+function startOfWeek(d) {
+  // Monday-as-week-start, midnight local.
+  const day = d.getDay() === 0 ? 6 : d.getDay() - 1;
+  const m = new Date(d);
+  m.setDate(d.getDate() - day);
+  m.setHours(0, 0, 0, 0);
+  return m;
+}
+function addDays(d, n) { const r = new Date(d); r.setDate(d.getDate() + n); return r; }
+function fmtDay(d)     { return d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric' }); }
+function fmtRange(a,b) {
+  const sameMonth = a.getMonth() === b.getMonth();
+  const aS = a.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const bS = b.toLocaleDateString(undefined, { month: sameMonth ? undefined : 'short', day: 'numeric' });
+  return `${aS} – ${bS}`;
+}
+function fmtTime(iso) {
+  const d = new Date(iso);
+  return d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+}
+
+function renderCalendarAgentView() {
+  calChatHistory = [];
+  calEvents = [];
+  calSelectedEventId = null;
+  const main = document.getElementById('main-area');
+  main.innerHTML = `
+    <div class="calview">
+      <div class="calview-rail">
+        <div class="calview-rail-header">
+          <button class="calview-nav" id="cal-prev" title="Previous week">‹</button>
+          <span class="calview-rail-title" id="cal-week-title">…</span>
+          <button class="calview-nav" id="cal-next" title="Next week">›</button>
+        </div>
+        <button class="calview-today-btn" id="cal-today-btn">Today</button>
+        <div class="calview-rail-section">Today</div>
+        <div class="calview-rail-list" id="cal-today-list">
+          <div class="calview-rail-loading">Loading…</div>
+        </div>
+        <div class="calview-rail-section">Upcoming this week</div>
+        <div class="calview-rail-list" id="cal-upcoming-list"></div>
+      </div>
+      <div class="calview-grid-panel" id="cal-grid-panel">
+        <div class="calview-grid-loading">Loading events…</div>
+      </div>
+      <div class="calview-chat-panel">
+        <div class="calview-chat-header">Calendar · ask anything</div>
+        <div class="chat-messages" id="cal-messages"></div>
+        <div class="chat-input-area">
+          <div class="chat-input-row">
+            <textarea class="chat-textarea" id="cal-input" rows="1"
+              placeholder="What should I prep for tomorrow?"></textarea>
+            <button class="btn-send" id="cal-send" disabled>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="22" y1="2" x2="11" y2="13"></line>
+                <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+  document.getElementById('cal-prev').addEventListener('click',  () => { calWeekStart = addDays(calWeekStart, -7); loadCalendarWeek(); });
+  document.getElementById('cal-next').addEventListener('click',  () => { calWeekStart = addDays(calWeekStart,  7); loadCalendarWeek(); });
+  document.getElementById('cal-today-btn').addEventListener('click', () => { calWeekStart = startOfWeek(new Date()); loadCalendarWeek(); });
+
+  // Chat input wiring
+  const ta  = document.getElementById('cal-input');
+  const btn = document.getElementById('cal-send');
+  const sync = () => {
+    btn.disabled = ta.value.trim().length === 0;
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight, 180) + 'px';
+  };
+  ta.addEventListener('input', sync);
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendCalendarChat(); }
+  });
+  btn.addEventListener('click', () => sendCalendarChat());
+  sync();
+
+  loadCalendarWeek();
+}
+
+async function loadCalendarWeek() {
+  const weekEnd = addDays(calWeekStart, 7);
+  document.getElementById('cal-week-title').textContent = fmtRange(calWeekStart, addDays(weekEnd, -1));
+  const grid = document.getElementById('cal-grid-panel');
+  grid.innerHTML = '<div class="calview-grid-loading">Loading events…</div>';
+  document.getElementById('cal-today-list').innerHTML = '<div class="calview-rail-loading">…</div>';
+  document.getElementById('cal-upcoming-list').innerHTML = '';
+
+  let data;
+  try {
+    data = await apiFetch(`/api/agents/calendar/events?from=${encodeURIComponent(calWeekStart.toISOString())}&to=${encodeURIComponent(weekEnd.toISOString())}`);
+  } catch (err) {
+    if (err.status === 409 && err.body?.error === 'calendar_not_registered') {
+      grid.innerHTML = `
+        <div class="calview-empty">
+          <div style="font-size:36px;margin-bottom:8px">📅</div>
+          <div style="font-weight:600;margin-bottom:6px">Calendar not connected</div>
+          <div style="font-size:13px;color:#666;max-width:340px;line-height:1.5;margin-bottom:14px">${esc(err.body.message)}</div>
+          <button class="btn btn-primary btn-sm" id="cal-reconnect-btn">Reconnect Calendar</button>
+        </div>`;
+      document.getElementById('cal-reconnect-btn').addEventListener('click', async () => {
+        try { await apiFetch(err.body.reconnectPath, { method: 'POST' }); loadCalendarWeek(); }
+        catch (e) { alert('Reconnect failed: ' + e.message); }
+      });
+      return;
+    }
+    grid.innerHTML = `<div class="calview-empty" style="color:#b91c1c">${esc(err.message)}</div>`;
+    return;
+  }
+  calEvents = data.events ?? [];
+  renderCalendarGrid();
+  renderCalendarRail();
+}
+
+function renderCalendarGrid() {
+  const grid = document.getElementById('cal-grid-panel');
+  const days = Array.from({ length: 7 }, (_, i) => addDays(calWeekStart, i));
+  // Fixed hour range covering business hours; out-of-range events still render
+  // (clamped + a side note on the event card).
+  const HOUR_START = 7;
+  const HOUR_END   = 22;
+  const HOURS = Array.from({ length: HOUR_END - HOUR_START }, (_, i) => HOUR_START + i);
+
+  grid.innerHTML = `
+    <div class="calview-grid-head">
+      <div class="calview-grid-head-cell calview-grid-head-time"></div>
+      ${days.map((d) => `
+        <div class="calview-grid-head-cell${isSameDay(d, new Date()) ? ' today' : ''}">
+          <div class="calview-grid-head-day">${esc(d.toLocaleDateString(undefined, { weekday: 'short' }))}</div>
+          <div class="calview-grid-head-date">${d.getDate()}</div>
+        </div>
+      `).join('')}
+    </div>
+    <div class="calview-grid-body" id="cal-grid-body">
+      ${HOURS.map(h => `
+        <div class="calview-grid-row">
+          <div class="calview-grid-time">${formatHour(h)}</div>
+          ${days.map(() => '<div class="calview-grid-cell"></div>').join('')}
+        </div>
+      `).join('')}
+    </div>
+  `;
+
+  // Position events as absolutely-positioned blocks per day column.
+  // Body is the positioning context; rows are the time grid behind them.
+  const body = document.getElementById('cal-grid-body');
+  const rowHeight = 44;        // matches CSS
+  const colCount  = 7;
+  const blocks = document.createElement('div');
+  blocks.className = 'calview-grid-blocks';
+  for (const ev of calEvents) {
+    const start = new Date(ev.start);
+    const end   = new Date(ev.end);
+    const dayIdx = days.findIndex(d => isSameDay(d, start));
+    if (dayIdx < 0) continue;
+    if (ev.isAllDay) continue;       // (all-day rendered in the rail; could add an all-day row later)
+    const startHour = start.getHours() + start.getMinutes() / 60;
+    const endHour   = end.getHours()   + end.getMinutes() / 60;
+    const top    = Math.max(0, (startHour - HOUR_START) * rowHeight);
+    const height = Math.max(18, (endHour - startHour) * rowHeight - 2);
+    blocks.insertAdjacentHTML('beforeend', `
+      <div class="calview-event"
+           data-id="${esc(ev.id)}"
+           style="grid-column: ${dayIdx + 2}; top: ${top}px; height: ${height}px;"
+           title="${esc(ev.title)}">
+        <div class="calview-event-time">${fmtTime(ev.start)}</div>
+        <div class="calview-event-title">${esc(ev.title)}</div>
+        ${ev.attendees.length > 0
+          ? `<div class="calview-event-attendees">${esc(ev.attendees.slice(0, 3).map(a => a.name ?? a.email.split('@')[0]).join(', '))}${ev.attendees.length > 3 ? ` +${ev.attendees.length - 3}` : ''}</div>`
+          : ''}
+      </div>
+    `);
+  }
+  body.appendChild(blocks);
+  body.querySelectorAll('.calview-event').forEach((el) => {
+    el.addEventListener('click', () => {
+      calSelectedEventId = el.dataset.id;
+      body.querySelectorAll('.calview-event.selected').forEach(x => x.classList.remove('selected'));
+      el.classList.add('selected');
+      // Auto-prompt with the event title — the chat already has every event
+      // in context, no need to re-fetch.
+      const ev = calEvents.find(e => e.id === calSelectedEventId);
+      if (ev) {
+        const ta = document.getElementById('cal-input');
+        ta.value = `Tell me about "${ev.title}"`;
+        ta.dispatchEvent(new Event('input'));
+        ta.focus();
+      }
+    });
+  });
+}
+
+function renderCalendarRail() {
+  const today = new Date();
+  const todayList = calEvents.filter(e => isSameDay(new Date(e.start), today)).slice(0, 12);
+  const upcoming  = calEvents.filter(e => !isSameDay(new Date(e.start), today) && new Date(e.start) > today).slice(0, 8);
+  const todayEl = document.getElementById('cal-today-list');
+  const upEl    = document.getElementById('cal-upcoming-list');
+  todayEl.innerHTML = todayList.length === 0
+    ? '<div class="calview-rail-empty">Nothing scheduled today.</div>'
+    : todayList.map(railRow).join('');
+  upEl.innerHTML = upcoming.length === 0
+    ? '<div class="calview-rail-empty">No further events this week.</div>'
+    : upcoming.map(railRow).join('');
+  document.querySelectorAll('.calview-rail-row').forEach((el) => {
+    el.addEventListener('click', () => {
+      const ev = calEvents.find(e => e.id === el.dataset.id);
+      if (!ev) return;
+      const ta = document.getElementById('cal-input');
+      ta.value = `Tell me about "${ev.title}"`;
+      ta.dispatchEvent(new Event('input'));
+      ta.focus();
+    });
+  });
+}
+
+function railRow(e) {
+  const time = e.isAllDay ? 'All day' : fmtTime(e.start);
+  const sub = [
+    e.attendees.slice(0, 2).map(a => a.name ?? a.email.split('@')[0]).join(', ') || (e.location || ''),
+    e.attendees.length > 2 ? `+${e.attendees.length - 2}` : '',
+  ].filter(Boolean).join(' ');
+  return `
+    <button class="calview-rail-row" data-id="${esc(e.id)}">
+      <span class="calview-rail-time">${esc(time)}</span>
+      <span class="calview-rail-meta">
+        <span class="calview-rail-title-line">${esc(e.title)}</span>
+        ${sub ? `<span class="calview-rail-sub">${esc(sub)}</span>` : ''}
+      </span>
+    </button>
+  `;
+}
+
+async function sendCalendarChat() {
+  const ta = document.getElementById('cal-input');
+  const msg = ta.value.trim();
+  if (!msg) return;
+  ta.value = ''; ta.style.height = 'auto';
+  document.getElementById('cal-send').disabled = true;
+
+  appendCalChatMessage('user', msg);
+  calChatHistory.push({ role: 'user', content: msg });
+
+  const bubble = appendCalChatMessage('assistant', '');
+  let text = '';
+  const weekEnd = addDays(calWeekStart, 7);
+  const res = await fetch('/api/agents/calendar/chat', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      message: msg,
+      history: calChatHistory.slice(0, -1),
+      from:    calWeekStart.toISOString(),
+      to:      weekEnd.toISOString(),
+    }),
+  });
+  if (!res.ok || !res.body) { bubble.textContent = 'Chat failed.'; return; }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const events = buffer.split('\n\n');
+    buffer = events.pop() ?? '';
+    for (const ev of events) {
+      const line = ev.trim();
+      if (!line.startsWith('data:')) continue;
+      try {
+        const data = JSON.parse(line.slice(5).trim());
+        if (data.type === 'text_delta') { text += data.delta; bubble.textContent = text; }
+        else if (data.type === 'error') { bubble.textContent = `Error: ${data.message}`; }
+      } catch {}
+    }
+  }
+  calChatHistory.push({ role: 'assistant', content: text });
+}
+
+function appendCalChatMessage(role, text) {
+  const list = document.getElementById('cal-messages');
+  const bubble = document.createElement('div');
+  bubble.className = `chat-bubble chat-bubble-${role}`;
+  bubble.textContent = text;
+  list.appendChild(bubble);
+  list.scrollTop = list.scrollHeight;
+  return bubble;
+}
+
+function isSameDay(a, b) {
+  return a.getFullYear() === b.getFullYear()
+      && a.getMonth()    === b.getMonth()
+      && a.getDate()     === b.getDate();
+}
+function formatHour(h) {
+  const ampm = h >= 12 ? 'p' : 'a';
+  const hr = h === 0 ? 12 : h > 12 ? h - 12 : h;
+  return `${hr}${ampm}`;
 }
 
 /* ─── Drive agent: Document Chat (3-pane file viewer + chat-with-doc) ──── */

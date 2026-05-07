@@ -1,0 +1,311 @@
+/**
+ * Calendar View — endpoints powering the Calendar agent's three-pane UX:
+ *   events list             →  GET  /api/agents/calendar/events
+ *   email context per event →  GET  /api/agents/calendar/email-context/:eventId
+ *   chat with events+emails →  POST /api/agents/calendar/chat
+ *
+ * The chat endpoint is the killer feature: when the user asks "what should
+ * I prep for tomorrow's 3pm with Luis?", the agent's system prompt is
+ * pre-built with:
+ *   1. Every event in the visible window (normalized: title, time, attendees)
+ *   2. For each event with attendees, recent emails from/to those attendees
+ *      over the prior 14 days (truncated snippets, not full bodies)
+ * with cache_control: ephemeral so multi-turn conversations re-use cached
+ * prefix tokens.
+ *
+ * Per-tenant isolation: every Drive / Gmail call goes through the
+ * mcporter-resolved per-tenant access token. No cross-tenant path here.
+ */
+
+import type { Express, Request, Response } from 'express';
+import Anthropic from '@anthropic-ai/sdk';
+import { tenantIdFromSession, type TenantId } from '../core/types/branded.js';
+import { callToolForTenant, readTenantMcporterConfig } from '../core/agents/mcp.js';
+import { requireAuthApi } from '../core/middleware.js';
+
+const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+const GCAL_SERVER  = 'google_calendar';
+const GMAIL_SERVER = 'gmail';
+const EMAIL_LOOKBACK_DAYS = 14;
+const MAX_EVENTS_INLINED  = 30;
+const MAX_EMAILS_PER_ATTENDEE = 4;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function unwrapMcpJson<T = unknown>(raw: any): T | null {
+  if (!raw || !Array.isArray(raw.content)) return null;
+  for (const part of raw.content) {
+    if (part?.type === 'text' && typeof part.text === 'string') {
+      try { return JSON.parse(part.text) as T; }
+      catch { continue; }
+    }
+  }
+  return null;
+}
+
+interface NormalizedEvent {
+  id:           string;
+  title:        string;
+  description:  string | null;
+  location:     string | null;
+  start:        string;        // ISO 8601
+  end:          string;
+  isAllDay:     boolean;
+  organizerEmail: string | null;
+  attendees:    Array<{ email: string; name: string | null; response: string }>;
+  meetingUrl:   string | null;
+  status:       string;
+  htmlLink:     string | null;
+}
+
+/**
+ * Pull events from gcal MCP and normalize to a single shape. Handles the
+ * { dateTime } vs { date } variants from Google's API.
+ */
+async function fetchEvents(tenantId: TenantId, fromIso: string, toIso: string): Promise<NormalizedEvent[]> {
+  const raw = await callToolForTenant(tenantId, GCAL_SERVER, 'list_events', {
+    calendarId: 'primary',
+    timeMin:    fromIso,
+    timeMax:    toIso,
+    limit:      MAX_EVENTS_INLINED,
+  });
+  const items = unwrapMcpJson<any[]>(raw) ?? [];
+  return items.map((e) => normalizeEvent(e)).filter((x): x is NormalizedEvent => x !== null);
+}
+
+function normalizeEvent(raw: any): NormalizedEvent | null {
+  if (!raw || !raw.id) return null;
+  const startsAt = raw.start?.dateTime ?? raw.start?.date ?? null;
+  const endsAt   = raw.end?.dateTime   ?? raw.end?.date   ?? null;
+  if (!startsAt || !endsAt) return null;
+  const isAllDay = !raw.start?.dateTime && !!raw.start?.date;
+  return {
+    id:             String(raw.id),
+    title:          String(raw.summary ?? '(no title)'),
+    description:    raw.description ?? null,
+    location:       raw.location ?? null,
+    start:          isAllDay ? `${startsAt}T00:00:00` : startsAt,
+    end:            isAllDay ? `${endsAt}T23:59:59`   : endsAt,
+    isAllDay,
+    organizerEmail: raw.organizer?.email ?? null,
+    attendees:      Array.isArray(raw.attendees)
+      ? raw.attendees.map((a: any) => ({
+          email:    String(a.email ?? ''),
+          name:     a.displayName ?? null,
+          response: String(a.responseStatus ?? 'needsAction'),
+        })).filter((a: any) => a.email)
+      : [],
+    meetingUrl:     raw.hangoutLink ?? raw.conferenceData?.entryPoints?.find((p: any) => p.entryPointType === 'video')?.uri ?? null,
+    status:         raw.status ?? 'confirmed',
+    htmlLink:       raw.htmlLink ?? null,
+  };
+}
+
+/**
+ * For a list of events, search Gmail for recent threads with each event's
+ * attendees. Returns a map: eventId → array of {from, subject, date, snippet}.
+ *
+ * Strategy: per-event single Gmail search using
+ *   from:(a@x.com OR b@y.com) newer_than:14d  ← pulls emails from the attendees
+ * Returns only the metadata fields the LLM cares about.
+ *
+ * Skipped if Gmail isn't connected (we let the chat continue without it).
+ */
+async function gatherEmailContext(
+  tenantId: TenantId,
+  events:   NormalizedEvent[],
+): Promise<Record<string, Array<{ from: string; subject: string; date: string; snippet: string }>>> {
+  // Skip if Gmail isn't registered for this tenant — keeps the calendar
+  // useful even when only gcal is connected.
+  const cfg = await readTenantMcporterConfig(tenantId).catch(() => ({ mcpServers: {} as Record<string, unknown> }));
+  if (!cfg.mcpServers?.[GMAIL_SERVER]) return {};
+
+  const out: Record<string, Array<{ from: string; subject: string; date: string; snippet: string }>> = {};
+  await Promise.all(events.map(async (ev) => {
+    if (ev.attendees.length === 0) return;
+    // Strip the user's own email out of the search — we want the OTHER
+    // side of the conversation. Cheap heuristic: organiser if present.
+    const others = ev.attendees
+      .filter((a) => a.email && a.email !== ev.organizerEmail)
+      .map((a) => a.email)
+      .slice(0, 6);     // Gmail OR-search has practical length limits
+    if (others.length === 0) return;
+    const fromClause = others.length === 1
+      ? `from:${others[0]}`
+      : `from:(${others.join(' OR ')})`;
+    const query = `${fromClause} newer_than:${EMAIL_LOOKBACK_DAYS}d`;
+    try {
+      const raw = await callToolForTenant(tenantId, GMAIL_SERVER, 'search_messages', {
+        query,
+        limit: MAX_EMAILS_PER_ATTENDEE,
+      });
+      const items = unwrapMcpJson<any[]>(raw) ?? [];
+      out[ev.id] = items.map((m) => ({
+        from:    String(m.from ?? ''),
+        subject: String(m.subject ?? ''),
+        date:    String(m.date ?? ''),
+        snippet: String(m.snippet ?? '').slice(0, 280),
+      }));
+    } catch { /* silent — agent still works without email context */ }
+  }));
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+export function attachCalendarViewRoutes(app: Express): void {
+  // ── events for a window ──────────────────────────────────────────────────
+  app.get('/api/agents/calendar/events', requireAuthApi, async (req, res) => {
+    let tenantId: TenantId;
+    try { tenantId = tenantIdFromSession(req) as TenantId; }
+    catch { return res.status(401).json({ error: 'Unauthorized' }); }
+
+    const fromIso = String(req.query.from ?? defaultWeekStart());
+    const toIso   = String(req.query.to   ?? defaultWeekEnd(fromIso));
+
+    try {
+      const events = await fetchEvents(tenantId, fromIso, toIso);
+      return res.json({ events, from: fromIso, to: toIso });
+    } catch (err: any) {
+      // Calendar not connected → mcporter doesn't have google_calendar.
+      if (err?.code === 'ENOENT' || /not configured|not connected/i.test(String(err?.message))) {
+        return res.status(409).json({
+          error:   'calendar_not_registered',
+          message: 'Google Calendar isn\'t registered for this tenant.',
+          reconnectPath: '/api/integrations/google_calendar/connect',
+        });
+      }
+      return res.status(500).json({ error: err?.message ?? 'Failed to fetch events' });
+    }
+  });
+
+  // ── email context for a single event ─────────────────────────────────────
+  app.get('/api/agents/calendar/email-context/:eventId', requireAuthApi, async (req, res) => {
+    let tenantId: TenantId;
+    try { tenantId = tenantIdFromSession(req) as TenantId; }
+    catch { return res.status(401).json({ error: 'Unauthorized' }); }
+    try {
+      const eventRaw = await callToolForTenant(tenantId, GCAL_SERVER, 'get_event', {
+        calendarId: 'primary',
+        eventId:    req.params.eventId,
+      });
+      const ev = normalizeEvent(unwrapMcpJson<any>(eventRaw));
+      if (!ev) return res.status(404).json({ error: 'Event not found' });
+      const ctx = await gatherEmailContext(tenantId, [ev]);
+      return res.json({ event: ev, emails: ctx[ev.id] ?? [] });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message ?? 'Failed to fetch context' });
+    }
+  });
+
+  // ── chat with events + email context inlined ────────────────────────────
+  app.post('/api/agents/calendar/chat', requireAuthApi, async (req, res) => {
+    let tenantId: TenantId;
+    try { tenantId = tenantIdFromSession(req) as TenantId; }
+    catch { return res.status(401).json({ error: 'Unauthorized' }); }
+    const { message, history = [], from, to } = (req.body ?? {}) as {
+      message: string;
+      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+      from?:   string;
+      to?:     string;
+    };
+    if (!message?.trim()) return res.status(400).json({ error: 'message required' });
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    const send = (event: object) => res.write(`data: ${JSON.stringify(event)}\n\n`);
+
+    try {
+      const fromIso = from ?? defaultWeekStart();
+      const toIso   = to   ?? defaultWeekEnd(fromIso);
+      // Both fan-outs in parallel — events are needed first but we can
+      // overlap the email context fetch with the rendering pipeline above.
+      const events = await fetchEvents(tenantId, fromIso, toIso);
+      const emailCtx = await gatherEmailContext(tenantId, events);
+
+      const eventsBlock = events.length === 0
+        ? 'No events in the visible window.'
+        : events.map((e) => formatEventForPrompt(e, emailCtx[e.id] ?? [])).join('\n\n');
+
+      const systemEventsBlock = `The user is looking at their calendar from ${fromIso} to ${toIso}. Here are the events in that window, with the latest email correspondence from each event\'s attendees (last ${EMAIL_LOOKBACK_DAYS} days). Always cite events by title + date when answering. If the user asks about prep, lean on the email snippets to suggest concrete next steps.\n\n${eventsBlock}`;
+
+      const stream = anthropic.messages.stream({
+        model: 'claude-sonnet-4-6',
+        max_tokens: 4096,
+        temperature: 0.2,
+        system: [
+          {
+            type: 'text',
+            text: 'You are the Calendar agent. You help the user understand what is on their schedule, what to prep for, and how to triage conflicts. Lead with the answer; cite event titles in brackets when relevant. If a question cannot be answered from the events + email snippets you have, say so and suggest the user open the specific email.',
+          },
+          {
+            type:          'text',
+            text:          systemEventsBlock,
+            cache_control: { type: 'ephemeral' },
+          } as any,
+        ],
+        messages: [
+          ...history.map((h) => ({ role: h.role, content: h.content })),
+          { role: 'user' as const, content: message },
+        ],
+      });
+
+      let full = '';
+      for await (const ev of stream) {
+        if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
+          full += ev.delta.text;
+          send({ type: 'text_delta', delta: ev.delta.text });
+        }
+      }
+      send({ type: 'done', full_text: full });
+    } catch (err: any) {
+      send({ type: 'error', message: err?.message ?? 'Chat failed' });
+    }
+    res.end();
+  });
+}
+
+function formatEventForPrompt(e: NormalizedEvent, emails: Array<{ from: string; subject: string; date: string; snippet: string }>): string {
+  const time = e.isAllDay
+    ? `${e.start.slice(0, 10)} (all day)`
+    : `${e.start.slice(0, 16).replace('T', ' ')} → ${e.end.slice(11, 16)}`;
+  const attendees = e.attendees.length === 0 ? 'no attendees'
+    : e.attendees.map(a => `${a.name ?? a.email}${a.response === 'declined' ? ' [declined]' : a.response === 'tentative' ? ' [tentative]' : ''}`).join(', ');
+  const lines = [
+    `[${e.title}] ${time}`,
+    `  Attendees: ${attendees}`,
+  ];
+  if (e.location) lines.push(`  Location: ${e.location}`);
+  if (e.meetingUrl) lines.push(`  Meeting URL present`);
+  if (e.description) lines.push(`  Notes: ${e.description.slice(0, 200)}`);
+  if (emails.length > 0) {
+    lines.push('  Recent emails from attendees:');
+    for (const m of emails) {
+      lines.push(`    - ${m.date.slice(0, 16)}  "${m.subject}" — ${m.snippet}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function defaultWeekStart(): string {
+  const now = new Date();
+  // Monday-as-week-start (locale-agnostic for product simplicity)
+  const day = now.getDay() === 0 ? 6 : now.getDay() - 1;
+  const monday = new Date(now);
+  monday.setDate(now.getDate() - day);
+  monday.setHours(0, 0, 0, 0);
+  return monday.toISOString();
+}
+function defaultWeekEnd(fromIso: string): string {
+  const from = new Date(fromIso);
+  const to = new Date(from.getTime() + 7 * 24 * 60 * 60_000);
+  return to.toISOString();
+}

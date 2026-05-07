@@ -12,6 +12,7 @@ import {
   attachRemoteBrowserWs,
 } from './server/remote-browser.js';
 import { attachDocumentChatRoutes } from './server/document-chat.js';
+import { attachCalendarViewRoutes } from './server/calendar-view.js';
 import { registerExtractor } from './core/agentic-login/index.js';
 import { holdedExtractor } from './core/agentic-login/holded.js';
 import { toastExtractor }  from './core/agentic-login/toast.js';
@@ -474,6 +475,12 @@ attachRemoteBrowserRoutes(app);
 // See server/document-chat.ts for the routes (files list/search, raw bytes,
 // extracted text, and the chat SSE endpoint with prompt-cached file context).
 attachDocumentChatRoutes(app);
+
+// Calendar View: three-pane week grid + chat. The chat endpoint inlines
+// every visible event AND auto-pulls recent emails from each event's
+// attendees (Gmail MCP) so the agent can answer prep questions without
+// the user manually picking emails. See server/calendar-view.ts.
+attachCalendarViewRoutes(app);
 
 app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
   const { id } = req.params;
