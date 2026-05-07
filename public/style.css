@@ -535,6 +535,19 @@ html, body { height: 100%; font-family: var(--font); font-size: 14px; }
 .integration-card:hover:not(.disabled) { border-color: var(--accent); }
 .integration-card.connected { border-color: var(--accent); }
 .integration-card.connected .integration-card-main { background: #f1f0ff; cursor: default; }
+
+/* Onboarding-wizard select-then-next: highlight the picked card distinctly
+   from connected (different shade) so users see what they're about to act on. */
+.integration-card.selected { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(91, 91, 214, .25); }
+.integration-card.selected .integration-card-main { background: #eef2ff; }
+.integration-card.selected .integration-card-main::after {
+  content: '✓';
+  position: absolute;
+  top: 8px; right: 10px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--accent);
+}
 .integration-card.disabled { opacity: .5; cursor: default; }
 .integration-card.disabled .integration-card-main { cursor: default; }
 .integration-card.gated { }
