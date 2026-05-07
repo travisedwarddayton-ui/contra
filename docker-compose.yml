@@ -67,6 +67,18 @@ services:
       CONNECTION_TIMEOUT: 600000
       MAX_CONCURRENT_SESSIONS: "10"
       KEEP_ALIVE: "true"
+      # Anti-bot-detection flags. Without these, sites with bot-detection
+      # (Holded, Cloudflare, etc.) detect the headless browser via
+      # navigator.webdriver and the "HeadlessChrome" user-agent and either
+      # silently reject logins or surface captcha. We:
+      #   --disable-blink-features=AutomationControlled
+      #     → removes navigator.webdriver
+      #   --user-agent=…
+      #     → replaces "HeadlessChrome/X" with "Chrome/X" (otherwise even a
+      #       real keystroke is rejected as bot input on strict sites)
+      #   --lang=en-US
+      #     → normalizes the locale tuple
+      DEFAULT_LAUNCH_ARGS: '["--disable-blink-features=AutomationControlled","--no-sandbox","--lang=en-US","--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.6167.85 Safari/537.36"]'
     # Internal only — contra reaches it via http://browserless:3000 inside the
     # network. No host port exposed (sandboxed, only contra talks to it).
     expose:

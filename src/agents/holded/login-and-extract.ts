@@ -52,6 +52,59 @@ export interface HoldedSessionHandle {
  * handle the caller can pass to waitForLogin / extractApiKey later, and
  * whose `events` emitter will fire status updates throughout the flow.
  */
+/**
+ * Stealth shim — injected before any page script runs, masks the most
+ * obvious browser-automation signals so sites with bot detection (Holded
+ * uses Cloudflare-style fingerprinting on its login page) treat the
+ * session as a real user. Layered on top of the launch-arg fixes in
+ * docker-compose's DEFAULT_LAUNCH_ARGS:
+ *   - removes navigator.webdriver
+ *   - fakes a non-empty navigator.plugins / mimeTypes
+ *   - normalizes navigator.languages
+ *   - patches Permissions.query to not return 'denied' for notifications
+ *     (a classic headless tell)
+ *   - exposes a window.chrome stub
+ */
+const STEALTH_INIT_SCRIPT = `
+(() => {
+  // navigator.webdriver
+  try {
+    Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => undefined, configurable: true });
+  } catch {}
+  // window.chrome
+  try {
+    if (!window.chrome) window.chrome = { runtime: {}, app: { isInstalled: false } };
+  } catch {}
+  // navigator.plugins (real browsers always have at least the PDF plugin)
+  try {
+    const fakePlugins = [
+      { name: 'PDF Viewer',           filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+      { name: 'Chrome PDF Viewer',    filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+      { name: 'Chromium PDF Viewer',  filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+    ];
+    Object.defineProperty(Navigator.prototype, 'plugins',   { get: () => fakePlugins,                 configurable: true });
+    Object.defineProperty(Navigator.prototype, 'mimeTypes', { get: () => [{ type: 'application/pdf' }], configurable: true });
+  } catch {}
+  // navigator.languages — must match the Accept-Language header order
+  try {
+    Object.defineProperty(Navigator.prototype, 'languages', { get: () => ['en-US', 'en'], configurable: true });
+  } catch {}
+  // Permissions.query — headless Chrome returns 'denied' for notifications,
+  // a real browser returns 'default' (or 'granted' if user opted in).
+  try {
+    const origQuery = window.Notification && Permissions.prototype.query;
+    if (origQuery) {
+      Permissions.prototype.query = function (params) {
+        if (params && params.name === 'notifications') {
+          return Promise.resolve({ state: Notification.permission });
+        }
+        return origQuery.call(this, params);
+      };
+    }
+  } catch {}
+})();
+`.trim();
+
 export async function startSession(opts: { tenantId: TenantId }): Promise<HoldedSessionHandle> {
   const cloud = getBrowserCloud();
   const session = await cloud.create({
@@ -61,6 +114,9 @@ export async function startSession(opts: { tenantId: TenantId }): Promise<Holded
   // Browserless gives us a default browser context — use it.
   const contexts = session.browser.contexts();
   const context = contexts[0] ?? await session.browser.newContext();
+  // Stealth shim runs before every navigation — must be installed at the
+  // CONTEXT level (not page) so it survives reloads/redirects on Holded.
+  await context.addInitScript({ content: STEALTH_INIT_SCRIPT });
   const page = await context.newPage();
   // Match the client canvas (public/remote-browser.html) so frames don't get
   // letterboxed or stretched. Browserless's default is smaller and renders
