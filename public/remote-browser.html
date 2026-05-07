@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Connect Holded — Contra</title>
+  <title>Agentic login — Contra</title>
   <style>
     :root { --accent: #5b5bd6; --bg: #0f0f17; --panel: #1a1a25; --text: #f5f5fa; --muted: #888; }
     html, body { margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
@@ -61,16 +61,16 @@
   <div class="wrap">
     <div class="topbar">
       <div class="logo">Contra · agent</div>
-      <div class="lock" title="This is the real Holded site, rendered through Contra">🔒</div>
-      <div class="url" id="url-bar">Loading https://app.holded.com/login …</div>
+      <div class="lock" title="This is the real provider site, rendered through Contra's agent">🔒</div>
+      <div class="url" id="url-bar">Loading sign-in page…</div>
       <div class="status-pill" id="status-pill">starting</div>
     </div>
     <div class="frame-area" id="frame-area">
       <canvas id="screen" width="1280" height="800" tabindex="0"></canvas>
       <div class="overlay" id="loading-overlay">
         <div class="spinner"></div>
-        <div style="font-size:14px"><strong>Loading Holded sign-in page</strong></div>
-        <div id="loading-detail" style="font-size:12px;color:#888">Connecting to https://app.holded.com…</div>
+        <div style="font-size:14px"><strong id="loading-title">Loading sign-in page</strong></div>
+        <div id="loading-detail" style="font-size:12px;color:#888">Connecting…</div>
       </div>
     </div>
     <div class="status-bar">
@@ -84,10 +84,15 @@
     const params      = new URLSearchParams(location.search);
     const integrationId = params.get('integrationId');
     const sessionId   = params.get('sessionId');
+    const providerName  = params.get('name') || integrationId || 'provider';
     if (!integrationId || !sessionId) {
       document.body.innerHTML = '<div style="padding:40px;color:#fca5a5">Missing integrationId/sessionId.</div>';
       return;
     }
+    // Provider-specific copy on the loading overlay.
+    document.title = `Sign in to ${providerName} — Contra`;
+    const titleEl = document.getElementById('loading-title');
+    if (titleEl) titleEl.textContent = `Loading ${providerName} sign-in`;
     const wsProto = location.protocol === 'https:' ? 'wss' : 'ws';
     const wsUrl   = `${wsProto}://${location.host}/api/integrations/${encodeURIComponent(integrationId)}/remote-browser/${encodeURIComponent(sessionId)}/stream`;
     const sseUrl  = `/api/integrations/${encodeURIComponent(integrationId)}/remote-browser/${encodeURIComponent(sessionId)}/status`;

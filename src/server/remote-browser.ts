@@ -1,30 +1,28 @@
 /**
- * Remote-browser endpoints — backbone of the "agent fetches the API key for
- * the user" flow (Phase 3f).
+ * Remote-browser endpoints — generic dispatcher for the agentic-login
+ * flow (Phase 3f / refactored Phase 3g).
  *
- * Three things wired here:
+ * Each non-OAuth integration ships an AgenticLoginExtractor module
+ * (src/core/agentic-login/<id>.ts) registered at boot. This module:
+ *   POST /api/integrations/:id/remote-browser/start
+ *     → looks up the extractor by id
+ *     → opens its loginUrl in a Browserless-backed Chromium
+ *     → returns { sessionId, popupUrl } for the popup to embed
+ *   GET  /api/integrations/:id/remote-browser/:sessionId/status (SSE)
+ *     → progress events emitted by the extractor (navigating, creating-key,
+ *        extracted, failed)
+ *   WS   /api/integrations/:id/remote-browser/:sessionId/stream
+ *     → bidirectional CDP screencast frames + input events
  *
- *   1. POST /api/integrations/:id/remote-browser/start
- *      Creates a remote-browser session for one integration (Holded today)
- *      and returns the popup URL the wizard should open.
+ * Pipeline (started lazily when the WS first connects):
+ *   1. wait until extractor.isLoggedIn(page.url()) returns true
+ *      (typically the user finishes signing in, completes 2FA, etc.)
+ *   2. extractor.extract(page) reads / creates credentials
+ *   3. extractor.register(creds) persists them and brings the integration
+ *      online via mcporter / BullMQ / markConnected
+ *   4. broadcast 'extracted' → popup self-closes → wizard refreshes
  *
- *   2. GET /api/integrations/:id/remote-browser/:sessionId/status (SSE)
- *      Streams human-readable progress events to the popup ('awaiting-login',
- *      'creating-key', 'extracted', 'failed') so the popup can render copy.
- *
- *   3. WebSocket /api/integrations/:id/remote-browser/:sessionId/stream
- *      Bidirectional frame/input bridge:
- *        Server → Client   { type: 'frame',  data: <base64 jpeg>, w, h }
- *                          { type: 'navigated', url }
- *        Client → Server   { type: 'mousedown' | 'mouseup' | 'mousemove', x, y, button? }
- *                          { type: 'wheel', x, y, deltaX, deltaY }
- *                          { type: 'keydown' | 'keyup', key, code, modifiers? }
- *                          { type: 'input',  text }      // for IME / paste
- *      Frames come from Chromium's CDP `Page.startScreencast`. Inputs are
- *      replayed via Playwright's mouse/keyboard APIs so they behave just
- *      like a real user typing into the page.
- *
- * Per-tenant isolation: each session is keyed by tenantId at create time,
+ * Per-tenant: each session is keyed by tenantId at create time, all
  * status / WS endpoints verify the requesting tenant matches before
  * acting (AP-02).
  */
@@ -32,31 +30,26 @@
 import express, { type Express, type Request, type Response } from 'express';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Server as HttpServer } from 'node:http';
-import type { CDPSession } from 'playwright-core';
-import { tenantIdFromSession } from '../core/types/branded.js';
-import { saveCredentials } from '../core/integration-credentials.js';
-import { markConnected } from '../integrations/registry.js';
+import type { CDPSession, BrowserContext, Page } from 'playwright-core';
+import { tenantIdFromSession, type TenantId } from '../core/types/branded.js';
+import { getBrowserCloud, type BrowserSession } from '../core/browser-cloud/index.js';
 import {
-  startSession,
-  waitForLogin,
-  extractApiKey,
-  close as closeSession,
-  type HoldedSessionHandle,
-} from '../agents/holded/login-and-extract.js';
-import * as holdedAgent from '../agents/holded/graph.js';
-import { enqueueJob, scheduleRecurring, QUEUE_REFRESH } from '../core/queue/index.js';
-import { registerTenantWorkers } from '../core/agents/workers.js';
+  getExtractor,
+  type AgenticLoginExtractor,
+  type ExtractorContext,
+} from '../core/agentic-login/index.js';
 
-// Holded is the only integration on this path today. Adding more (R365,
-// Toast, Glovo) is a matter of branching here on `id` and reusing the same
-// session/streaming machinery with a different login-and-extract module.
-const SUPPORTED = new Set(['holded']);
+const POLL_LOGIN_MS    = 1_000;
+const LOGIN_TIMEOUT_MS = 8 * 60_000;     // 8 minutes — generous for MFA / captcha
+const VIEWPORT         = { width: 1280, height: 800 };
 
 interface SessionState {
   sessionId:    string;
-  tenantId:     string;
+  tenantId:     TenantId;
   integrationId: string;
-  handle:       HoldedSessionHandle;
+  extractor:    AgenticLoginExtractor;
+  browserSession: BrowserSession;
+  page:         Page;
   /** SSE clients subscribed to status events. */
   sseClients:   Set<Response>;
   /** Active CDP screencast session (per WS connection). */
@@ -64,7 +57,7 @@ interface SessionState {
   status:       'awaiting-login' | 'streaming' | 'extracting' | 'extracted' | 'failed' | 'closed';
   /** Last status payload — replayed on new SSE clients so reconnects pick up where they were. */
   lastStatus:   { stage: string; message: string };
-  /** True once we've started the waitForLogin → extractApiKey flow (idempotent guard). */
+  /** True once we've started the waitForLogin → extract pipeline (idempotent guard). */
   extractionStarted: boolean;
 }
 
@@ -95,40 +88,54 @@ export function attachRemoteBrowserRoutes(app: Express): void {
   // ── Start ────────────────────────────────────────────────────────────────
   app.post('/api/integrations/:id/remote-browser/start', express.json(), async (req, res) => {
     const { id } = req.params;
-    if (!SUPPORTED.has(id)) {
-      return res.status(400).json({ error: `Remote-browser flow not implemented for ${id}.` });
+    const extractor = getExtractor(id);
+    if (!extractor) {
+      return res.status(400).json({ error: `Agentic login not implemented for ${id}.` });
     }
-    let tenantId: string;
-    try { tenantId = tenantIdFromSession(req); }
+    let tenantId: TenantId;
+    try { tenantId = tenantIdFromSession(req) as TenantId; }
     catch { return res.status(401).json({ error: 'Unauthorized' }); }
 
     console.log(`[remote-browser/start] tenant=${tenantId} integration=${id} — creating session`);
     try {
-      const handle = await startSession({ tenantId: tenantId as any });
-      console.log(`[remote-browser/start] session=${handle.sessionId} created; navigated to Holded login`);
+      const cloud = getBrowserCloud();
+      const browserSession = await cloud.create({ tenantId, integrationId: id });
+
+      // Browserless gives us a default context — use it. Apply the
+      // extractor's stealth init script BEFORE creating the page so
+      // it's installed for every navigation that follows.
+      const context: BrowserContext = browserSession.browser.contexts()[0]
+        ?? await browserSession.browser.newContext();
+      if (extractor.contextInit) {
+        await context.addInitScript({ content: extractor.contextInit });
+      }
+      if (extractor.prepareContext) await extractor.prepareContext(context);
+
+      const page = await context.newPage();
+      await page.setViewportSize(VIEWPORT);
+      await page.goto(extractor.loginUrl, { waitUntil: 'load', timeout: 30_000 });
+
+      console.log(`[remote-browser/start] session=${browserSession.sessionId} created; navigated to ${extractor.loginUrl}`);
+
       const state: SessionState = {
-        sessionId:     handle.sessionId,
+        sessionId:     browserSession.sessionId,
         tenantId,
         integrationId: id,
-        handle,
+        extractor,
+        browserSession,
+        page,
         sseClients:    new Set(),
         cdp:           null,
         status:        'awaiting-login',
-        lastStatus:    { stage: 'awaiting-login', message: 'Sign in to Holded in the browser window above.' },
+        lastStatus:    { stage: 'awaiting-login', message: `Sign in to ${extractor.name} in this window — your password is typed directly into ${extractor.name}, never seen by Contra.` },
         extractionStarted: false,
       };
-      states.set(handle.sessionId, state);
-
-      // Pipe agent-emitted status events into the SSE broadcast.
-      handle.events.on('status', (s: { stage: string; message: string }) => {
-        console.log(`[remote-browser ${handle.sessionId.slice(0,8)}] status: ${s.stage} — ${s.message}`);
-        broadcast(state, s);
-      });
+      states.set(browserSession.sessionId, state);
 
       return res.json({
         status:    'remote-browser-ready',
-        sessionId: handle.sessionId,
-        popupUrl:  `/remote-browser.html?integrationId=${encodeURIComponent(id)}&sessionId=${encodeURIComponent(handle.sessionId)}`,
+        sessionId: browserSession.sessionId,
+        popupUrl:  `/remote-browser.html?integrationId=${encodeURIComponent(id)}&sessionId=${encodeURIComponent(browserSession.sessionId)}&name=${encodeURIComponent(extractor.name)}`,
       });
     } catch (err: any) {
       console.error(`[remote-browser/start] FAILED tenant=${tenantId} integration=${id}: ${err?.message ?? err}`);
@@ -151,7 +158,6 @@ export function attachRemoteBrowserRoutes(app: Express): void {
     });
     res.flushHeaders();
     state.sseClients.add(res);
-    // Replay last status so the popup can pick up where it left off if it reconnects.
     res.write(`data: ${JSON.stringify(state.lastStatus)}\n\n`);
 
     req.on('close', () => {
@@ -159,7 +165,7 @@ export function attachRemoteBrowserRoutes(app: Express): void {
     });
   });
 
-  // ── Cancel / close ───────────────────────────────────────────────────────
+  // ── Cancel ───────────────────────────────────────────────────────────────
   app.post('/api/integrations/:id/remote-browser/:sessionId/cancel', async (req, res) => {
     const { sessionId } = req.params;
     const tenantId = authorizedTenantOrNull(req, sessionId);
@@ -190,10 +196,10 @@ export function attachRemoteBrowserWs(httpServer: HttpServer): void {
 async function onConnection(ws: WebSocket, sessionId: string): Promise<void> {
   const state = states.get(sessionId);
   if (!state) { ws.close(); return; }
-  console.log(`[remote-browser ${sessionId.slice(0,8)}] WS connected — attaching CDP screencast`);
+  console.log(`[remote-browser ${sessionId.slice(0,8)}] WS connected — attaching CDP screencast (${state.integrationId})`);
   state.status = 'streaming';
 
-  const page = state.handle.page;
+  const page = state.page;
   let cdp: CDPSession;
   try {
     cdp = await page.context().newCDPSession(page);
@@ -204,7 +210,6 @@ async function onConnection(ws: WebSocket, sessionId: string): Promise<void> {
     return;
   }
 
-  // ── Outbound: Chromium screencast frames → client ─────────────────────
   cdp.on('Page.screencastFrame', async (frame: any) => {
     try {
       ws.send(JSON.stringify({ type: 'frame', data: frame.data, meta: frame.metadata }));
@@ -212,7 +217,7 @@ async function onConnection(ws: WebSocket, sessionId: string): Promise<void> {
     } catch { /* client likely closed */ }
   });
   cdp.on('Page.frameNavigated', (ev: any) => {
-    if (ev.frame?.parentId) return; // only main frame
+    if (ev.frame?.parentId) return;
     try { ws.send(JSON.stringify({ type: 'navigated', url: ev.frame.url })); } catch {/* ignore */}
   });
 
@@ -220,31 +225,16 @@ async function onConnection(ws: WebSocket, sessionId: string): Promise<void> {
   await cdp.send('Page.startScreencast', {
     format:        'jpeg',
     quality:       70,
-    maxWidth:      1280,
-    maxHeight:     800,
+    maxWidth:      VIEWPORT.width,
+    maxHeight:     VIEWPORT.height,
     everyNthFrame: 1,
   });
-  console.log(`[remote-browser ${sessionId.slice(0,8)}] screencast started (1280x800 jpeg q=70); page url=${page.url()}`);
+  console.log(`[remote-browser ${sessionId.slice(0,8)}] screencast started; page url=${page.url()}`);
 
-  // Tell the client the page's current URL up front.
   try { ws.send(JSON.stringify({ type: 'navigated', url: page.url() })); } catch { /* ignore */ }
 
-  // ── Inbound: client input events → Playwright ─────────────────────────
-  //
-  // Keyboard model (matches the client, see public/remote-browser.html):
-  //   { type: 'type',  text }    →  page.keyboard.insertText(text)
-  //                                 actually inserts characters into the
-  //                                 focused input. This is what makes
-  //                                 typing work — keyboard.down/up alone
-  //                                 only emit keydown/keyup events without
-  //                                 inserting text.
-  //   { type: 'press', key }     →  page.keyboard.press(key)
-  //                                 'Tab' | 'Enter' | 'Backspace' |
-  //                                 'Control+v' | 'Shift+ArrowDown' | …
-  //
-  // Mouse: down/up include x/y so we always re-position the cursor before
-  // pressing. Otherwise quick pointer movements between down and up land
-  // the click on the wrong element.
+  // Inbound: client input events → Playwright (insertText for typed text,
+  // press for special keys; mousedown/up include x/y to keep clicks aligned).
   ws.on('message', async (msg) => {
     let ev: any;
     try { ev = JSON.parse(msg.toString()); } catch { return; }
@@ -287,19 +277,16 @@ async function onConnection(ws: WebSocket, sessionId: string): Promise<void> {
     void (async () => {
       try { await cdp.send('Page.stopScreencast').catch(() => {}); } catch { /* ignore */ }
       state.cdp = null;
-      // Don't tear down — user might have closed the tab and the agent
-      // could still be mid-extraction. The reaper or explicit cancel
-      // closes the underlying browser.
     })();
   });
 
-  // ── Kick off the wait-for-login → extract pipeline (idempotent) ───────
+  // Kick off the wait-for-login → extract pipeline (idempotent).
   if (!state.extractionStarted) {
     state.extractionStarted = true;
     void runExtractionPipeline(state).catch((err) => {
-      console.error('[remote-browser] extraction failed:', err?.message ?? err);
+      console.error(`[remote-browser ${sessionId.slice(0,8)}] extraction failed: ${err?.message ?? err}`);
       state.status = 'failed';
-      broadcast(state, { stage: 'failed', message: err?.message ?? 'Could not complete the connection.' });
+      broadcast(state, { stage: 'failed', message: err?.message ?? `Could not complete the connection.` });
     });
   }
 }
@@ -309,43 +296,49 @@ async function onConnection(ws: WebSocket, sessionId: string): Promise<void> {
 // ---------------------------------------------------------------------------
 
 async function runExtractionPipeline(state: SessionState): Promise<void> {
-  await waitForLogin(state.handle);
+  const ctx: ExtractorContext = {
+    tenantId: state.tenantId,
+    emit: (stage, message) => {
+      console.log(`[remote-browser ${state.sessionId.slice(0,8)}] ${stage}: ${message}`);
+      broadcast(state, { stage, message });
+    },
+  };
+
+  await waitForLogin(state);
   state.status = 'extracting';
 
-  const apiKey = await extractApiKey(state.handle);
-
-  // Persist + register the integration via the existing holded-agent path.
-  await saveCredentials(state.tenantId, 'holded', { apiKey });
-  const result = await holdedAgent.invokeConnect(state.tenantId as any, apiKey);
-  if (result.status !== 'connected') {
-    throw new Error(`Holded refused the extracted key: ${result.message ?? 'unknown error'}`);
-  }
-  registerTenantWorkers(state.tenantId as any);
-  await scheduleRecurring(
-    state.tenantId as any,
-    QUEUE_REFRESH,
-    { tenantId: state.tenantId as any, agentId: holdedAgent.HOLDED_AGENT_ID, workflow: 'refresh', integrationId: 'holded' },
-    { every: 15 * 60 * 1000 },
-    `tenant:${state.tenantId}:holded:refresh`,
-  );
-  await enqueueJob(state.tenantId as any, QUEUE_REFRESH, {
-    tenantId: state.tenantId as any, agentId: holdedAgent.HOLDED_AGENT_ID, workflow: 'refresh', integrationId: 'holded',
-  });
-  await markConnected(state.tenantId, 'holded', {});
+  const creds = await state.extractor.extract(state.page, ctx);
+  await state.extractor.register(creds, ctx);
 
   state.status = 'extracted';
-  broadcast(state, { stage: 'extracted', message: 'Connected. The agent will now keep your data in sync automatically.' });
+  broadcast(state, { stage: 'extracted', message: `Connected. Contra will keep your ${state.extractor.name} data in sync automatically.` });
 
-  // Brief delay so the popup can render the success state before we
-  // unilaterally close the browser.
+  // Brief delay so the popup can render the success state before we close.
   setTimeout(() => { void teardown(state); }, 1500);
+}
+
+async function waitForLogin(state: SessionState): Promise<void> {
+  const deadline = Date.now() + LOGIN_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    let url: string;
+    try { url = state.page.url(); }
+    catch { throw new Error('Browser session closed unexpectedly.'); }
+
+    if (state.extractor.isLoggedIn(url)) {
+      broadcast(state, { stage: 'detecting', message: `Login detected — fetching your ${state.extractor.name} credentials.` });
+      return;
+    }
+    await new Promise(r => setTimeout(r, POLL_LOGIN_MS));
+  }
+  throw new Error('Timed out waiting for login (8 min). Close the popup and try again.');
 }
 
 async function teardown(state: SessionState): Promise<void> {
   if (state.status === 'closed') return;
   state.status = 'closed';
   try { if (state.cdp) await state.cdp.send('Page.stopScreencast').catch(() => {}); } catch { /* ignore */ }
-  try { await closeSession(state.handle); } catch { /* ignore */ }
+  try { await state.page.context().close(); } catch { /* ignore */ }
+  try { await getBrowserCloud().close(state.browserSession.sessionId); } catch { /* ignore */ }
   states.delete(state.sessionId);
   for (const r of state.sseClients) { try { r.end(); } catch { /* ignore */ } }
 }

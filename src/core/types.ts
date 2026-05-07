@@ -133,6 +133,13 @@ export interface IntegrationMeta {
    * Plaintext; the UI wraps each line in a paragraph.
    */
   guidance?:             string;
+  /**
+   * True for non-OAuth providers that ship an AgenticLoginExtractor
+   * (src/core/agentic-login/<id>.ts). The wizard opens a popup → user
+   * signs in to the provider directly → agent extracts API credentials.
+   * The user never has to know what an API key is.
+   */
+  agenticLogin?:         boolean;
 }
 
 export interface Tool {

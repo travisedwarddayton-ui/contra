@@ -43,8 +43,10 @@ export const INTEGRATION_CATALOG: IntegrationMeta[] = [
     name: 'Holded',
     icon: '📘',
     description: 'Spanish accounting: invoices, expenses, VAT, chart of accounts.',
-    // Phase 2 (ADR 0001 rev-4): connection handled by holded-agent + self-hosted mcp-holded.
+    // Phase 3g: agentic-login. User signs in to Holded; agent fetches
+    // the API key from /settings/developers. See src/core/agentic-login/holded.ts.
     authType: 'agent',
+    agenticLogin: true,
     category: 'finance',
     comingSoon: false,
     onboardingComplexity: 'instant',
@@ -268,9 +270,11 @@ export const INTEGRATION_CATALOG: IntegrationMeta[] = [
     name: 'Toast POS',
     icon: '🍞',
     description: 'Point-of-sale & order data.',
-    // Phase 3c (ADR 0001 rev-4): connection handled by toast-agent + self-hosted mcp-toast.
-    // The wizard collects clientId / clientSecret / restaurantGuid via apikey-required form.
+    // Phase 3g: agentic-login. User signs in to Toast Web; agent walks
+    // the API access page and extracts clientId/clientSecret/restaurantGuid.
+    // See src/core/agentic-login/toast.ts.
     authType: 'agent',
+    agenticLogin: true,
     category: 'pos',
     comingSoon: false,
     onboardingComplexity: 'instant',

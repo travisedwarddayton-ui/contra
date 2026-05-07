@@ -1186,15 +1186,18 @@ function runIntegrationAction(card) {
     return;
   }
 
-  // 'agent' authType (rev-4) — invoke the integration agent's connect graph,
-  // which plans the path (oauth / apikey / cross-system-discovery) and
-  // returns a structured result. Render the right step based on result.status.
+  // 'agent' authType (rev-4). Two sub-flows:
+  //
+  //   - agenticLogin: user signs in to the provider in a popup window
+  //     streamed from a server-side Chromium; the agent extracts API
+  //     credentials. Used for non-OAuth providers (Holded, Toast, …).
+  //     The user never sees an API key.
+  //
+  //   - otherwise: invoke the integration agent's connect graph directly
+  //     (handles OAuth-via-MCP for Stripe, reused-OAuth for Gmail/Outlook/
+  //     GCal, etc).
   if (authType === 'agent') {
-    // Holded uses the remote-browser flow (Phase 3f): user signs in to
-    // Holded in a popup window streamed from a server-side Chromium, the
-    // agent extracts an API key, then closes the popup. The user never
-    // sees an API key.
-    if (id === 'holded') {
+    if (intg.agenticLogin) {
       startRemoteBrowserFlow(id);
       return;
     }
@@ -1244,14 +1247,15 @@ function startRemoteBrowserFlow(integrationId) {
     alert(`Pop-up blocked. Please allow pop-ups for this site so the agent can sign you in to ${intg?.name || integrationId}.`);
     return;
   }
+  const providerName = intg?.name || integrationId;
   popup.document.write(
     `<!DOCTYPE html><html><body style="margin:0;background:#0f0f17;color:#f5f5fa;font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh">
        <div style="text-align:center;max-width:420px;padding:24px">
          <div style="width:40px;height:40px;margin:0 auto 16px;border:3px solid #25253a;border-top-color:#5b5bd6;border-radius:50%;animation:spin .9s linear infinite"></div>
-         <div style="font-size:15px;font-weight:600;margin-bottom:8px">Opening Holded sign-in</div>
+         <div style="font-size:15px;font-weight:600;margin-bottom:8px">Opening ${esc(providerName)} sign-in</div>
          <div style="font-size:13px;color:#888;line-height:1.5">
-           Contra's agent is launching a secure browser to <code style="color:#c4d4ff">app.holded.com/login</code>.
-           When it loads, sign in normally — the agent will then fetch your API key and close this window.
+           Contra's agent is launching a secure browser to ${esc(providerName)}.
+           When it loads, sign in normally — the agent will then fetch your API credentials and close this window.
          </div>
        </div>
        <style>@keyframes spin { to { transform: rotate(360deg); } }</style>

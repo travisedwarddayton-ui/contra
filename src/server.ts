@@ -11,6 +11,9 @@ import {
   attachRemoteBrowserRoutes,
   attachRemoteBrowserWs,
 } from './server/remote-browser.js';
+import { registerExtractor } from './core/agentic-login/index.js';
+import { holdedExtractor } from './core/agentic-login/holded.js';
+import { toastExtractor }  from './core/agentic-login/toast.js';
 
 import { ensureIndexes, getSystemMongoUri } from './core/db/mongo.js';
 import {
@@ -598,45 +601,16 @@ app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
     }
   }
 
-  // ---- Toast (apikey path: clientId + clientSecret + restaurantGuid) ------
+  // ---- Toast: agentic-login flow (Phase 3g) ------------------------------
+  // Old apikey path (asking the user to find clientId / clientSecret /
+  // restaurantGuid in Toast Web) retired. Wizard now opens a popup, user
+  // signs into Toast normally, agent extracts the credentials. See
+  // src/core/agentic-login/toast.ts for the extractor + selectors.
   if (id === 'toast') {
-    const body         = (req.body ?? {}) as Record<string, unknown>;
-    const clientId       = typeof body.clientId       === 'string' ? body.clientId.trim()       : '';
-    const clientSecret   = typeof body.clientSecret   === 'string' ? body.clientSecret.trim()   : '';
-    const restaurantGuid = typeof body.restaurantGuid === 'string' ? body.restaurantGuid.trim() : '';
-    if (!clientId || !clientSecret || !restaurantGuid) {
-      return res.json({
-        status: 'apikey-required',
-        reason: 'Toast uses a machine-client OAuth (clientId + clientSecret) and a restaurant GUID. ' +
-                'Get them from Toast → Toast Web → Integrations → API access.',
-        fields: [
-          { key: 'clientId',       label: 'Toast Client ID',       helpText: 'TOAST_CLIENT_ID — issued by Toast.' },
-          { key: 'clientSecret',   label: 'Toast Client Secret',   helpText: 'TOAST_CLIENT_SECRET — keep secret.', secret: true },
-          { key: 'restaurantGuid', label: 'Toast Restaurant GUID', helpText: 'Your specific restaurant location GUID.' },
-        ],
-      });
-    }
-    try {
-      const result = await toastAgent.invokeConnect(tenantId, { clientId, clientSecret, restaurantGuid });
-      if (result.status === 'connected') {
-        registerTenantWorkers(tenantId);
-        await scheduleRecurring(
-          tenantId,
-          QUEUE_REFRESH,
-          { tenantId, agentId: toastAgent.TOAST_AGENT_ID, workflow: 'refresh', integrationId: 'toast' },
-          { every: 15 * 60 * 1000 },
-          `tenant:${tenantId}:toast:refresh`,
-        );
-        await enqueueJob(tenantId, QUEUE_REFRESH, {
-          tenantId, agentId: toastAgent.TOAST_AGENT_ID, workflow: 'refresh', integrationId: 'toast',
-        });
-        await markConnected(tenantId, 'toast', {});
-      }
-      return res.json(result);
-    } catch (err: any) {
-      console.error(`[api/integrations/toast/connect]`, err.message);
-      return res.status(500).json({ error: err.message || 'Connect failed' });
-    }
+    return res.json({
+      status: 'remote-browser-required',
+      message: 'Toast is connected via agentic-login. Click Connect again — the popup will open Toast\'s sign-in.',
+    });
   }
 
   if (id !== 'stripe') {
@@ -1207,6 +1181,12 @@ async function start() {
     await ensureAllTenantsInitialized();
     await bootstrapAllTenantWorkers(personsCol);
     setBrowserCloudProvider(browserlessProvider);
+    // Register agentic-login extractors. Each provider that doesn't have
+    // OAuth (Stripe / Gmail / etc. don't need this — they OAuth directly)
+    // ships a module here. The wizard checks the catalog's `agenticLogin`
+    // flag to decide whether to use this flow vs OAuth/credentials.
+    registerExtractor(holdedExtractor);
+    registerExtractor(toastExtractor);
     console.log(`[contra] BUILD_HASH=${BUILD_HASH}`);
 
     // Switch from app.listen() to http.createServer() so we can attach a
