@@ -454,7 +454,17 @@ export async function getMarketplaceView(
     accountsByProvider.set(a.provider, list);
   }
 
-  return INTEGRATION_CATALOG.map<MarketplaceIntegrationView>((meta) => {
+  // Sort the catalog before mapping so featured integrations always
+  // appear first in the API response — that way even a stale frontend
+  // (cached app.js, third-party consumer of the same endpoint) still
+  // gets the right top-of-pane order. Within "featured" and "rest"
+  // buckets we preserve catalog declaration order as the tiebreaker.
+  const ordered = [
+    ...INTEGRATION_CATALOG.filter(m => m.featured),
+    ...INTEGRATION_CATALOG.filter(m => !m.featured),
+  ];
+
+  return ordered.map<MarketplaceIntegrationView>((meta) => {
     const providerAccounts = accountsByProvider.get(meta.id);
     if (providerAccounts && providerAccounts.length > 0) {
       const liveAccounts = providerAccounts.filter(a => a.isConnected);
