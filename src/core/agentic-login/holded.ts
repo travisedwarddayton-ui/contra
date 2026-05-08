@@ -19,7 +19,7 @@
  * the user knows what to expect.
  */
 
-import type { Page } from 'playwright-core';
+import type { Page, Frame } from 'playwright-core';
 import type { AgenticLoginExtractor, ExtractorContext } from './types.js';
 import { saveCredentials } from '../integration-credentials.js';
 import { connectIntegration } from '../../integrations/registry.js';
@@ -89,6 +89,19 @@ export const holdedExtractor: AgenticLoginExtractor = {
     ctx.emit('navigating', 'Opening Holded developer settings…');
     await navigateToApiKeysPage(page, ctx);
     await page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
+    // Holded sometimes lazily mounts the API panel after networkidle —
+    // give the iframe a beat to render its table before we scan.
+    await page.waitForTimeout(800);
+
+    // Holded's "Settings → Developers" panel is rendered inside an
+    // iframe (the account-setup modal embeds it). page.locator and
+    // page.evaluate only see the top frame, so we have to find the frame
+    // that actually contains the API content and scope every read/click
+    // to it. Without this, the previous version saw an empty page and
+    // fell through to the (also iframe-blocked) create button — both
+    // operations failed silently.
+    const apiFrame = await findApiFrame(page);
+    ctx.emit('navigating', `Located API panel${apiFrame === page.mainFrame() ? '' : ' (in iframe)'}.`);
 
     // 1. Try to reuse an existing key. We prefer one we created
     //    ourselves (description matches /contra/i) so repeat connects
@@ -97,7 +110,7 @@ export const holdedExtractor: AgenticLoginExtractor = {
     //    read+write, all later keys are read-only — so creating a new
     //    key on accounts that already have one would actively be worse
     //    than reuse.
-    const existing = await readKeyFromPage(page);
+    const existing = await readKeyFromFrame(apiFrame);
     if (existing) {
       const label = existing.description ? ` ("${existing.description}")` : '';
       ctx.emit('extracted', `Reusing existing Holded API key${label} — no new key created.`);
@@ -106,7 +119,7 @@ export const holdedExtractor: AgenticLoginExtractor = {
 
     // 2. No keys exist yet — create one named "Contra".
     ctx.emit('creating-key', 'Creating a new "Contra" API key…');
-    const createBtn = page.locator(
+    const createBtn = apiFrame.locator(
       [
         'button:has-text("New Api Key")',
         'button:has-text("New API Key")',
@@ -123,14 +136,14 @@ export const holdedExtractor: AgenticLoginExtractor = {
     }
     await createBtn.click();
 
-    const nameField = page.locator(
+    const nameField = apiFrame.locator(
       'input[name="name"], input[name="description"], input[placeholder*="name" i], input[placeholder*="nombre" i], input[placeholder*="description" i], input[placeholder*="descripción" i]',
     ).first();
     if (await nameField.isVisible({ timeout: 3_000 }).catch(() => false)) {
       await nameField.fill('Contra');
     }
 
-    const confirm = page.locator(
+    const confirm = apiFrame.locator(
       'button:has-text("Save"), button:has-text("Create"), button:has-text("Guardar"), button:has-text("Crear")',
     ).last();
     if (await confirm.isVisible({ timeout: 3_000 }).catch(() => false)) {
@@ -138,7 +151,7 @@ export const holdedExtractor: AgenticLoginExtractor = {
     }
 
     await page.waitForTimeout(1_500);
-    const newKey = await readKeyFromPage(page);
+    const newKey = await readKeyFromFrame(apiFrame);
     if (!newKey) {
       throw new Error('Created an API key but couldn\'t read it back from the DOM. Try again or report a screenshot.');
     }
@@ -214,10 +227,33 @@ async function is404(page: Page): Promise<boolean> {
 }
 
 /**
- * Scrape the API-keys page for an existing key. Returns the key + its
- * description (the row's first column) if found. Holded renders keys
- * in `<td>` cells, not in `<input>`/`<code>`, so the previous selector-
- * based approach missed them; this walks the whole body text instead.
+ * Find the frame that hosts Holded's API-keys panel. Holded embeds the
+ * developer-settings UI inside an iframe (the `/account/setup` modal),
+ * so the top page's body has none of the API content. We walk every
+ * frame in the page and pick the first one whose body mentions any of
+ * the API-section markers in EN or ES. Falls back to the main frame
+ * (which means future Holded restructures that drop the iframe still
+ * work without code changes).
+ */
+async function findApiFrame(page: Page): Promise<Frame> {
+  const markerRe = /APIKEY|API key|Nueva API|API documentation|Documentación|Desarrolladores/i;
+  for (const frame of page.frames()) {
+    try {
+      const has = await frame.evaluate(
+        (re) => new RegExp(re, 'i').test(document.body?.innerText || ''),
+        markerRe.source,
+      );
+      if (has) return frame;
+    } catch { /* cross-origin frames throw — skip */ }
+  }
+  return page.mainFrame();
+}
+
+/**
+ * Scrape the API-keys panel for an existing key. Returns the key + its
+ * description (the row's first column) if found. Scoped to the supplied
+ * frame so it works whether Holded renders the panel in the main page
+ * or an iframe.
  *
  * Selection priority:
  *   1. Any row whose description matches /contra/i — i.e. a key we
@@ -226,10 +262,10 @@ async function is404(page: Page): Promise<boolean> {
  *      first key created, so reusing whatever's there is correct
  *      behaviour.
  */
-async function readKeyFromPage(
-  page: Page,
+async function readKeyFromFrame(
+  frame: Frame,
 ): Promise<{ key: string; description: string | null } | null> {
-  return page.evaluate(() => {
+  return frame.evaluate(() => {
     const txt = document.body?.innerText || '';
     if (!txt) return null;
     const lines = txt.split('\n').map(l => l.trim()).filter(Boolean);

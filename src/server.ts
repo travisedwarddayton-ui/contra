@@ -158,7 +158,12 @@ app.get('/dashboard.html', requireAuth, (_req, res) => {
 app.use(
   express.static(PUBLIC_DIR, {
     setHeaders(res, filePath) {
-      if (filePath.endsWith('app.js') || filePath.endsWith('style.css')) {
+      // Hot-iterating files: never cache, so users always get the latest
+      // build without needing to hard-refresh. Includes the agentic-login
+      // popup so JS changes to status/overlay handling apply immediately.
+      if (filePath.endsWith('app.js')
+       || filePath.endsWith('style.css')
+       || filePath.endsWith('remote-browser.html')) {
         res.setHeader('Cache-Control', 'no-store');
       }
     },
