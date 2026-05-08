@@ -344,7 +344,7 @@ app.get('/api/integrations/:id/auth', requireAuthApi, async (req, res) => {
     } else if (id === 'outlook') {
       authUrl = getMicrosoftAuthUrl();
     } else if (isGoogleServiceIntegration(id)) {
-      authUrl = getGoogleServiceAuthUrl(req.session, id);
+      authUrl = await getGoogleServiceAuthUrl(req.session, id);
     } else {
       return res.status(501).json({ error: `OAuth flow not yet implemented for: ${id}` });
     }
@@ -947,7 +947,7 @@ app.post('/api/accounts/:accountId/reconnect', requireAuthApi, async (req, res) 
     if (account.provider !== 'gmail') {
       return res.status(501).json({ error: 'Reconnect not yet implemented for provider: ' + account.provider });
     }
-    const authUrl = getGoogleReconnectAuthUrl(req.session, accountId);
+    const authUrl = await getGoogleReconnectAuthUrl(req.session, accountId);
     res.json({ authUrl });
   } catch (err: any) {
     console.error(`[api/accounts/${accountId}/reconnect]`, err.message);

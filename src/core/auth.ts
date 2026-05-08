@@ -7,6 +7,7 @@ import {
   registerAddress,
   clearAccountNeedsReauth,
   getAccountById,
+  listAccountsByTenant,
 } from './email-accounts.js';
 import { connectIntegration } from '../integrations/registry.js';
 import { syncIntegrationBackground } from '../integrations/sync.js';
@@ -91,7 +92,45 @@ export function isGoogleServiceIntegration(id: string): boolean {
   return Object.prototype.hasOwnProperty.call(GOOGLE_SERVICE_SCOPES, id);
 }
 
-function buildGoogleAuthUrl(state?: string, extraScopes: string[] = []): string {
+/**
+ * Build a Google OAuth2 redirect URL. Friction tuning lives here.
+ *
+ * Defaults match the original signin behaviour: `prompt=consent` so
+ * Google guarantees a refresh_token, no login_hint so the picker shows.
+ *
+ * Callers reduce friction by passing options:
+ *   - `loginHint`: pre-fills Google's account picker with that email.
+ *     If the user has that account signed in, Google auto-selects it
+ *     and skips the picker entirely. Use for reconnect /
+ *     add-google-service where we know exactly which account.
+ *   - `prompt`:
+ *       'consent'        — force the consent screen (signin only —
+ *                          guarantees a refresh_token even if the user
+ *                          has authorized us before).
+ *       'select_account' — force the picker but skip consent if scopes
+ *                          unchanged. Use for add-inbox where the user
+ *                          explicitly wants to choose a different account.
+ *       undefined        — Google's default. Skips consent if scopes
+ *                          already granted; auto-uses single signed-in
+ *                          account if there's only one. The friction-
+ *                          minimising mode for repeat operations on a
+ *                          known account.
+ *
+ * Google quirk: when `prompt` is omitted, Google may NOT return a
+ * refresh_token if the user has authorized this client before. That's
+ * fine for reconnect / add-google-service — we already have the user's
+ * stored refresh_token and the callback handler tolerates an absent one.
+ */
+interface BuildGoogleAuthUrlOpts {
+  loginHint?: string;
+  prompt?:    'consent' | 'select_account' | undefined;
+}
+
+function buildGoogleAuthUrl(
+  state?: string,
+  extraScopes: string[] = [],
+  opts: BuildGoogleAuthUrlOpts = { prompt: 'consent' },
+): string {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   if (!clientId) throw new Error('GOOGLE_CLIENT_ID is not set');
 
@@ -103,9 +142,10 @@ function buildGoogleAuthUrl(state?: string, extraScopes: string[] = []): string 
     response_type: 'code',
     scope:         scopes,
     access_type:   'offline',
-    prompt:        'consent',
     include_granted_scopes: 'true',
   });
+  if (opts.prompt) params.set('prompt', opts.prompt);
+  if (opts.loginHint) params.set('login_hint', opts.loginHint);
   if (state) params.set('state', state);
 
   return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
@@ -116,7 +156,12 @@ export function getGoogleAuthUrl(state?: string): string {
   return buildGoogleAuthUrl(state);
 }
 
-/** Begin an "add another Gmail inbox" flow. Stores intent in session. */
+/** Begin an "add another Gmail inbox" flow. Stores intent in session.
+ *
+ * No login_hint: the user is explicitly trying to add a DIFFERENT
+ * account, pre-selecting their primary would be wrong. `select_account`
+ * forces Google to show the picker (skipping consent if already granted)
+ * — best UX for "I want to choose which account to add". */
 export function getGoogleAddInboxAuthUrl(session: OAuthSessionLike): string {
   if (!session.user) throw new Error('Cannot add inbox: no active session');
   const nonce = newNonce();
@@ -127,15 +172,26 @@ export function getGoogleAddInboxAuthUrl(session: OAuthSessionLike): string {
     provider:  'google',
     expiresAt: Date.now() + PENDING_OAUTH_TTL_MS,
   };
-  return buildGoogleAuthUrl(encodeState({ mode: 'add-inbox', nonce }));
+  return buildGoogleAuthUrl(
+    encodeState({ mode: 'add-inbox', nonce }),
+    [],
+    { prompt: 'select_account' },
+  );
 }
 
-/** Begin a "reconnect this specific inbox" flow. */
-export function getGoogleReconnectAuthUrl(
+/** Begin a "reconnect this specific inbox" flow.
+ *
+ * We know exactly which account this is for, so login_hint auto-selects
+ * it and Google skips both the picker and consent (scopes haven't
+ * changed). For users with multiple Google accounts in their browser,
+ * this is the difference between 2 clicks and 0. Async to look up the
+ * account's email address. */
+export async function getGoogleReconnectAuthUrl(
   session: OAuthSessionLike,
   accountId: string,
-): string {
+): Promise<string> {
   if (!session.user) throw new Error('Cannot reconnect: no active session');
+  const account = await getAccountById(session.user.tenantId, accountId);
   const nonce = newNonce();
   session.pendingOAuth = {
     mode:      'reconnect',
@@ -145,7 +201,18 @@ export function getGoogleReconnectAuthUrl(
     provider:  'google',
     expiresAt: Date.now() + PENDING_OAUTH_TTL_MS,
   };
-  return buildGoogleAuthUrl(encodeState({ mode: 'reconnect', nonce }));
+  return buildGoogleAuthUrl(
+    encodeState({ mode: 'reconnect', nonce }),
+    [],
+    {
+      // Reconnect against the same account → auto-select.
+      loginHint: account?.address,
+      // Drop prompt=consent: scopes are unchanged so Google just refreshes
+      // the access_token. Refresh_token absence is harmless — we keep the
+      // existing one (callback handler tolerates this).
+      prompt: undefined,
+    },
+  );
 }
 
 /**
@@ -153,14 +220,28 @@ export function getGoogleReconnectAuthUrl(
  * scopes needed for a specific Google service (Calendar / Drive / Business
  * Profile). On success, the primary account's token is replaced with the
  * broader-scoped one and the integration is marked connected.
+ *
+ * login_hint = the user's primary Gmail address, so Google auto-selects
+ * the correct account. prompt is omitted: if scopes were already granted
+ * (re-connecting after disconnect), Google skips consent entirely; if
+ * the new scopes aren't yet granted, Google shows the consent for ONLY
+ * the new scopes. Either way, no account picker.
  */
-export function getGoogleServiceAuthUrl(
+export async function getGoogleServiceAuthUrl(
   session: OAuthSessionLike,
   integrationId: string,
-): string {
+): Promise<string> {
   if (!session.user) throw new Error('Cannot connect Google service: no active session');
   const extra = GOOGLE_SERVICE_SCOPES[integrationId];
   if (!extra) throw new Error(`Unknown Google service integration: ${integrationId}`);
+
+  // Find the tenant's primary Gmail account so we can pre-fill
+  // login_hint. EmailAccount.provider is 'gmail' for Google-backed
+  // inboxes (the legacy field name); Microsoft inboxes are 'outlook'.
+  // If there isn't one (rare — user signed in via Microsoft only),
+  // fall back to the picker by omitting the hint.
+  const accounts = await listAccountsByTenant(session.user.tenantId);
+  const primary = accounts.find(a => a.provider === 'gmail' && a.isConnected) ?? accounts.find(a => a.provider === 'gmail');
 
   const nonce = newNonce();
   session.pendingOAuth = {
@@ -174,6 +255,10 @@ export function getGoogleServiceAuthUrl(
   return buildGoogleAuthUrl(
     encodeState({ mode: 'add-google-service', nonce }),
     extra,
+    {
+      loginHint: primary?.address,
+      prompt:    undefined,
+    },
   );
 }
 
