@@ -79,11 +79,21 @@ export const toastExtractor: AgenticLoginExtractor = {
   loginUrl:   TOAST_LOGIN_URL,
   contextInit: STEALTH_INIT_SCRIPT,
 
-  isLoggedIn(url) {
+  async isLoggedIn(page) {
     // Toast lands operators on /restaurant-admin/<restaurantGuid>/... or
-    // /toast-web/dashboard depending on their account type. /login,
-    // /forgot-password, /sso/* are still on the auth flow.
-    return /toasttab\.com/.test(url) && !/\/login|\/forgot-password|\/sso\b|\/auth\b/i.test(url);
+    // /toast-web/dashboard depending on their account type. We
+    // deny-list every auth-flow path we know about and DOM-probe for
+    // any password / OTP / code input — same belt-and-braces approach
+    // the Holded extractor uses so MFA / 2FA / verify pages we never
+    // enumerated by URL still keep us in the auth phase.
+    const url = page.url();
+    if (!/toasttab\.com/.test(url)) return false;
+    if (/\/(login|signup|register|reset(-password)?|forgot(-password)?|sso|auth|verify|verification|2fa|mfa|otp|code|challenge|two-factor|confirm)(\/|$|\?)/i.test(url)) return false;
+    const stillAuthing = await page.locator(
+      'input[type=password]:visible, input[name=otp]:visible, input[name=code]:visible, input[autocomplete=one-time-code]:visible, input[inputmode=numeric][maxlength="6"]:visible, input[placeholder*="code" i]:visible',
+    ).first().isVisible({ timeout: 500 }).catch(() => false);
+    if (stillAuthing) return false;
+    return true;
   },
 
   async extract(page: Page, ctx: ExtractorContext): Promise<Record<string, string>> {

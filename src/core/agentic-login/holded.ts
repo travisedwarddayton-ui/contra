@@ -79,10 +79,41 @@ export const holdedExtractor: AgenticLoginExtractor = {
   loginUrl:   HOLDED_LOGIN_URL,
   contextInit: STEALTH_INIT_SCRIPT,
 
-  isLoggedIn(url) {
-    // Holded redirects to /<orgSlug> or /home / /dashboard after login.
-    // /login, /reset, /signup, /sso/* are auth flows we wait through.
-    return /app\.holded\.com/.test(url) && !/\/login|\/reset|\/signup|\/sso\b/i.test(url);
+  async isLoggedIn(page) {
+    // Step 1 — domain check. Off-domain (Google OAuth redirect, Holded
+    // marketing site, etc.) is never logged-in.
+    const url = page.url();
+    if (!/app\.holded\.com/.test(url)) return false;
+
+    // Step 2 — URL deny-list. Covers every auth-flow path I could
+    // enumerate from Holded across EN + ES + their post-2024 redesign.
+    // Crucially includes verify/2fa/mfa/code/challenge — the MFA bug
+    // came from /login alone being too narrow. Also denies /sso/*
+    // and /auth/* prefix paths, which Holded uses for OAuth bridges.
+    const AUTH_PATHS = /\/(login|signup|register|reset(-password)?|forgot|sso|auth|verify|verification|2fa|mfa|otp|code|challenge|two-factor|confirm)(\/|$|\?)/i;
+    if (AUTH_PATHS.test(url)) return false;
+
+    // Step 3 — DOM probe. Even if the URL slipped past the deny-list
+    // (Holded adds a new MFA path, redesigns auth flow, …), a visible
+    // password/OTP/code input means we're still authenticating. This is
+    // the safety net: catches any auth URL pattern we didn't think to
+    // enumerate above.
+    const authInput = page.locator(
+      [
+        'input[type=password]:visible',
+        'input[name=otp]:visible',
+        'input[name=code]:visible',
+        'input[name=verificationCode]:visible',
+        'input[autocomplete=one-time-code]:visible',
+        'input[inputmode=numeric][maxlength="6"]:visible',
+        'input[placeholder*="code" i]:visible',
+        'input[placeholder*="código" i]:visible',
+      ].join(', '),
+    ).first();
+    const stillAuthing = await authInput.isVisible({ timeout: 500 }).catch(() => false);
+    if (stillAuthing) return false;
+
+    return true;
   },
 
   async extract(page: Page, ctx: ExtractorContext): Promise<Record<string, string>> {

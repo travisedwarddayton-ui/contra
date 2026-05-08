@@ -49,10 +49,19 @@ export interface AgenticLoginExtractor {
    */
   contextInit?: string;
   /**
-   * Heuristic to detect login completion. Polled against the page URL on a
-   * timer; once it returns true the dispatcher takes over and runs extract().
+   * Heuristic to detect login completion. Receives the live Page (not just
+   * the URL) so extractors can combine URL checks with DOM probes — the
+   * URL alone is unreliable across multi-step auth flows (MFA / 2FA /
+   * verify / challenge pages can live under arbitrary paths). Polled by
+   * the dispatcher; once it resolves true, extract() runs.
+   *
+   * Implementations should:
+   *   - reject any URL on the auth domain that hosts a login or
+   *     verification step (deny-list URLs and DOM-probe for password /
+   *     OTP / code inputs)
+   *   - return true only once the page is unambiguously authenticated
    */
-  isLoggedIn(url: string): boolean;
+  isLoggedIn(page: Page): boolean | Promise<boolean>;
   /**
    * Run after isLoggedIn returns true. Free to navigate further (e.g. to a
    * "Settings → API" subpage), interact with the DOM, and read out

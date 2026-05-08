@@ -352,14 +352,32 @@ async function runExtractionPipeline(state: SessionState): Promise<void> {
 
 async function waitForLogin(state: SessionState): Promise<void> {
   const deadline = Date.now() + LOGIN_TIMEOUT_MS;
+  // We require the URL to be stable AND isLoggedIn=true across two
+  // consecutive polls before declaring login complete. Without this,
+  // a brief flicker through a non-auth URL during a redirect chain
+  // (e.g. password → /post-auth → /verify for MFA → /dashboard) would
+  // race extract() onto the wrong page and trash the user's MFA flow.
+  let lastUrl: string | null = null;
+  let consecutive = 0;
+
   while (Date.now() < deadline) {
     let url: string;
     try { url = state.page.url(); }
     catch { throw new Error('Browser session closed unexpectedly.'); }
 
-    if (state.extractor.isLoggedIn(url)) {
-      broadcast(state, { stage: 'detecting', message: `Login detected — fetching your ${state.extractor.name} credentials.` });
-      return;
+    let loggedIn = false;
+    try { loggedIn = await Promise.resolve(state.extractor.isLoggedIn(state.page)); }
+    catch (err: any) { console.warn(`[remote-browser ${state.sessionId.slice(0,8)}] isLoggedIn threw: ${err?.message ?? err}`); }
+
+    if (loggedIn && url === lastUrl) {
+      consecutive += 1;
+      if (consecutive >= 2) {
+        broadcast(state, { stage: 'detecting', message: `Login detected — fetching your ${state.extractor.name} credentials.` });
+        return;
+      }
+    } else {
+      consecutive = loggedIn ? 1 : 0;
+      lastUrl = url;
     }
     await new Promise(r => setTimeout(r, POLL_LOGIN_MS));
   }
