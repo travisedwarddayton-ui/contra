@@ -118,33 +118,63 @@ export const holdedExtractor: AgenticLoginExtractor = {
     }
 
     // 2. No keys exist yet — create one named "Contra".
+    //
+    // Defensive after a 2026-05-08 incident where loose selectors
+    // (matching plain "Create" / "Crear") clicked random Holded
+    // onboarding buttons instead of "+ New Api Key", spawning unwanted
+    // Holded entities. New rules:
+    //   - selectors must mention "API" or "Key" — never plain "Create"
+    //   - we ASSERT the API table is present (header text "APIKEY")
+    //     before any click, so a navigation that lands on the wrong
+    //     page surfaces a clear error instead of trashing the account
+    //   - confirm-button selectors are scoped inside a dialog/modal,
+    //     not the whole frame, so they can't match the page-level
+    //     "Create company" buttons
+    if (!(await apiFrame.locator('text=/APIKEY|API\\s*Key/i').first().isVisible({ timeout: 3_000 }).catch(() => false))) {
+      throw new Error(
+        'Could not confirm we\'re on the Holded API-keys panel — refusing to click anything to avoid creating unrelated entities. Please open Holded → Settings → Developers → API directly and click "+ New Api Key" yourself; we\'ll pick it up on next reconnect.',
+      );
+    }
+
     ctx.emit('creating-key', 'Creating a new "Contra" API key…');
     const createBtn = apiFrame.locator(
       [
+        // Must mention API or Key. No plain "Create"/"Crear" — too broad.
         'button:has-text("New Api Key")',
         'button:has-text("New API Key")',
         'button:has-text("Nueva API Key")',
+        'button:has-text("Nueva Api Key")',
         'button:has-text("Crear API Key")',
-        'button:has-text("Create")',
-        'button:has-text("Crear")',
-        'button:has-text("Add")',
+        'button:has-text("Crear Api Key")',
+        'button:has-text("Add API")',
         '[role=button]:has-text("New Api Key")',
+        '[role=button]:has-text("Nueva Api Key")',
       ].join(', '),
     ).first();
     if (!(await createBtn.isVisible({ timeout: 5_000 }).catch(() => false))) {
-      throw new Error('Holded API-key page didn\'t expose a Create button — UI may have changed.');
+      throw new Error(
+        'Holded\'s "+ New Api Key" button isn\'t where we expected. Open Holded → Settings → Developers → API and click it manually; we\'ll re-detect on next connect.',
+      );
     }
     await createBtn.click();
 
-    const nameField = apiFrame.locator(
+    // Wait for the create-key dialog to open before filling — without
+    // this we can race the dialog mount.
+    const dialog = apiFrame.locator('[role=dialog], .modal, .dialog').first();
+    await dialog.waitFor({ state: 'visible', timeout: 5_000 }).catch(() => {});
+
+    const nameField = dialog.locator(
       'input[name="name"], input[name="description"], input[placeholder*="name" i], input[placeholder*="nombre" i], input[placeholder*="description" i], input[placeholder*="descripción" i]',
     ).first();
     if (await nameField.isVisible({ timeout: 3_000 }).catch(() => false)) {
       await nameField.fill('Contra');
     }
 
-    const confirm = apiFrame.locator(
-      'button:has-text("Save"), button:has-text("Create"), button:has-text("Guardar"), button:has-text("Crear")',
+    // Confirm button — scoped to the dialog so it can't accidentally
+    // match a page-level "Create" button. The dialog's own primary
+    // action is what we want.
+    const confirm = dialog.locator(
+      'button:has-text("Save"), button:has-text("Guardar"), button[type=submit]',
     ).last();
     if (await confirm.isVisible({ timeout: 3_000 }).catch(() => false)) {
       await confirm.click();
@@ -153,7 +183,9 @@ export const holdedExtractor: AgenticLoginExtractor = {
     await page.waitForTimeout(1_500);
     const newKey = await readKeyFromFrame(apiFrame);
     if (!newKey) {
-      throw new Error('Created an API key but couldn\'t read it back from the DOM. Try again or report a screenshot.');
+      throw new Error(
+        'Clicked Create but couldn\'t read the new key back. The dialog may have stayed open or Holded showed a confirmation step we don\'t recognise. Open Holded → Settings → Developers → API to see what state it\'s in.',
+      );
     }
     ctx.emit('extracted', 'API key created — wiring up Contra…');
     return { apiKey: newKey.key };

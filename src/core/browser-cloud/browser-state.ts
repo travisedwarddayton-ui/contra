@@ -82,27 +82,65 @@ export async function rehydrateTenantBrowser(
 }
 
 /**
+ * Domains whose cookies are SAFE and USEFUL to persist across sessions.
+ *
+ * The original goal of cookie persistence is to populate "Sign in with
+ * Google" pickers on third-party providers (Holded, Stripe, …). Google's
+ * sign-in cookies are the only ones that achieve that goal — and any
+ * other provider's session cookies (e.g. app.holded.com) cause
+ * surprising side effects: rehydrating a stale Holded session can drop
+ * the user into the middle of an onboarding wizard or "create an
+ * account" flow on the next connect.
+ *
+ * So we whitelist Google domains and drop everything else. If we ever
+ * need persistence for another auth surface (Microsoft, Apple ID), add
+ * the domain here explicitly — never widen the filter.
+ */
+const PERSIST_COOKIE_DOMAINS = [
+  'google.com',
+  '.google.com',
+  'accounts.google.com',
+  '.accounts.google.com',
+  'googleapis.com',
+  '.googleapis.com',
+];
+
+function shouldPersistCookie(c: { domain?: string }): boolean {
+  const d = (c.domain || '').toLowerCase().replace(/^\./, '');
+  return PERSIST_COOKIE_DOMAINS.some((allowed) => {
+    const a = allowed.toLowerCase().replace(/^\./, '');
+    return d === a || d.endsWith('.' + a);
+  });
+}
+
+/**
  * Snapshot the BrowserContext's current cookies and write them atomically.
- * Called on session teardown (success OR cancel) so even an aborted Holded
- * connect still saves the Google account the user just signed into.
+ * Called on session teardown (success OR cancel). Only Google-domain
+ * cookies are persisted — everything else (including the provider the
+ * user just connected to) is dropped, so a stale provider session can't
+ * carry over and confuse the next connect.
  */
 export async function persistTenantBrowser(
   tenantId: TenantId,
   context: BrowserContext,
-): Promise<{ saved: number }> {
+): Promise<{ saved: number; skipped: number }> {
   let cookies: any[] = [];
   try { cookies = await context.cookies(); }
   catch (err: any) {
     console.warn(`[browser-state] tenant=${tenantId} cookies() failed: ${err?.message ?? err}`);
-    return { saved: 0 };
+    return { saved: 0, skipped: 0 };
   }
-  if (cookies.length === 0) return { saved: 0 };
+
+  const total = cookies.length;
+  const filtered = cookies.filter(shouldPersistCookie);
+  const skipped = total - filtered.length;
+  if (filtered.length === 0) return { saved: 0, skipped };
 
   await ensureTenantDir(tenantId);
   const finalPath = browserStatePath(tenantId);
   const tmpPath   = `${finalPath}.tmp`;
-  const payload: PersistedBrowserState = { savedAt: new Date().toISOString(), cookies };
+  const payload: PersistedBrowserState = { savedAt: new Date().toISOString(), cookies: filtered };
   await writeFile(tmpPath, JSON.stringify(payload), { mode: 0o600 });
   await rename(tmpPath, finalPath);
-  return { saved: cookies.length };
+  return { saved: filtered.length, skipped };
 }

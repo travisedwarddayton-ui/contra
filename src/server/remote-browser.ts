@@ -367,11 +367,13 @@ async function teardown(state: SessionState): Promise<void> {
   try { if (state.cdp) await state.cdp.send('Page.stopScreencast').catch(() => {}); } catch { /* ignore */ }
   // Snapshot cookies BEFORE closing the context — even on user-cancelled
   // sessions, if they signed into a Google account the picker should
-  // remember it on next time.
+  // remember it on next time. Provider-domain cookies are filtered out
+  // by persistTenantBrowser (only Google-domain cookies survive), so
+  // a stale Holded session can't carry over to the next connect.
   try {
-    const { saved } = await persistTenantBrowser(state.tenantId, state.page.context());
-    if (saved > 0) {
-      console.log(`[remote-browser ${state.sessionId.slice(0,8)}] saved ${saved} cookies for tenant=${state.tenantId}`);
+    const { saved, skipped } = await persistTenantBrowser(state.tenantId, state.page.context());
+    if (saved > 0 || skipped > 0) {
+      console.log(`[remote-browser ${state.sessionId.slice(0,8)}] persisted ${saved} cookies (dropped ${skipped} non-Google) for tenant=${state.tenantId}`);
     }
   } catch (err: any) {
     console.warn(`[remote-browser ${state.sessionId.slice(0,8)}] persistTenantBrowser failed: ${err?.message ?? err}`);
