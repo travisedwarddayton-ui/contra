@@ -1609,7 +1609,7 @@ function renderComplexityBadge(complexity, authType) {
 
 function filterIntegrations(list, search, category) {
   const q = search.trim().toLowerCase();
-  return list.filter(i => {
+  const filtered = list.filter(i => {
     if (category !== 'all' && i.category !== category) return false;
     if (!q) return true;
     const hay = [
@@ -1621,6 +1621,14 @@ function filterIntegrations(list, search, category) {
     ].filter(Boolean).join(' ').toLowerCase();
     return hay.includes(q);
   });
+  // Featured items pin to the top of every view (all categories, every
+  // search). Within "featured" and "rest" buckets we preserve catalog
+  // order so adding multiple featured items keeps a deterministic
+  // top-of-pane ordering.
+  return [
+    ...filtered.filter(i => i.featured),
+    ...filtered.filter(i => !i.featured),
+  ];
 }
 
 function uniqueCategories(list) {

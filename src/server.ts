@@ -43,6 +43,7 @@ import { getTenant, setOnboardingStatus, updateOrgProfile, ensureAllTenantsIniti
 import { tenantIdFromSession } from './core/types/branded.js';
 import * as stripeAgent  from './agents/stripe/graph.js';
 import * as holdedAgent  from './agents/holded/graph.js';
+import * as glopAgent    from './agents/glop/graph.js';
 import * as gmailAgent   from './agents/gmail/graph.js';
 import * as outlookAgent from './agents/outlook/graph.js';
 import * as toastAgent   from './agents/toast/graph.js';
@@ -644,6 +645,47 @@ app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
       return res.json(result);
     } catch (err: any) {
       console.error(`[api/integrations/holded/connect]`, err.message);
+      return res.status(500).json({ error: err.message || 'Connect failed' });
+    }
+  }
+
+  // ---- Glop TPV (apikey path — Client ID + Client Secret) ---------------
+  // Glop's API is partner-gated; the user gets credentials from
+  // soporte@glop.es and pastes them here. No agentic-login needed —
+  // there's no UI surface to scrape, the credentials live in an email.
+  if (id === 'glop') {
+    const clientId     = typeof (req.body as any)?.clientId     === 'string' ? (req.body as any).clientId.trim()     : '';
+    const clientSecret = typeof (req.body as any)?.clientSecret === 'string' ? (req.body as any).clientSecret.trim() : '';
+    if (!clientId || !clientSecret) {
+      return res.json({
+        status: 'apikey-required',
+        reason: 'Glop\'s REST API is partner-gated. Email soporte@glop.es with your CIF/NIF + business name to receive a Client ID + Secret Key, then paste them here.',
+        fields: [
+          { key: 'clientId',     label: 'Glop Client ID',      helpText: 'Issued by Glop partner support.' },
+          { key: 'clientSecret', label: 'Glop Client Secret',  helpText: 'Issued together with the Client ID; treat as a password.', sensitive: true },
+        ],
+      });
+    }
+    try {
+      const result = await glopAgent.invokeConnect(tenantId, clientId, clientSecret);
+      if (result.status === 'connected') {
+        await saveCredentials(tenantId, 'glop', { clientId, clientSecret });
+        registerTenantWorkers(tenantId);
+        await scheduleRecurring(
+          tenantId,
+          QUEUE_REFRESH,
+          { tenantId, agentId: glopAgent.GLOP_AGENT_ID, workflow: 'refresh', integrationId: 'glop' },
+          { every: 15 * 60 * 1000 },
+          `tenant:${tenantId}:glop:refresh`,
+        );
+        await enqueueJob(tenantId, QUEUE_REFRESH, {
+          tenantId, agentId: glopAgent.GLOP_AGENT_ID, workflow: 'refresh', integrationId: 'glop',
+        });
+        await connectIntegration(tenantId, 'glop', {});
+      }
+      return res.json(result);
+    } catch (err: any) {
+      console.error(`[api/integrations/glop/connect]`, err.message);
       return res.status(500).json({ error: err.message || 'Connect failed' });
     }
   }

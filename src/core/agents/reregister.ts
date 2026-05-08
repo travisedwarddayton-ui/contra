@@ -29,6 +29,7 @@ import * as gcalAgent    from '../../agents/google-calendar/graph.js';
 import * as gdriveAgent  from '../../agents/google-drive/graph.js';
 import * as holdedAgent  from '../../agents/holded/graph.js';
 import * as toastAgent   from '../../agents/toast/graph.js';
+import * as glopAgent    from '../../agents/glop/graph.js';
 import { loadCredentials } from '../integration-credentials.js';
 
 /**
@@ -91,6 +92,14 @@ async function rereinstallForTenant(tenantId: TenantId, integrationIds: string[]
             clientSecret:   creds.clientSecret,
             restaurantGuid: creds.restaurantGuid,
           });
+          if (r.status === 'connected') ok += 1; else failed += 1;
+          break;
+        }
+        case 'glop': {
+          if (have.has('glop')) { skipped += 1; break; }
+          const creds = await loadCredentials(tenantId, 'glop');
+          if (!creds?.clientId || !creds?.clientSecret) { failed += 1; break; }
+          const r = await glopAgent.invokeConnect(tenantId, creds.clientId, creds.clientSecret);
           if (r.status === 'connected') ok += 1; else failed += 1;
           break;
         }

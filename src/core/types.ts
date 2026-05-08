@@ -140,6 +140,13 @@ export interface IntegrationMeta {
    * The user never has to know what an API key is.
    */
   agenticLogin?:         boolean;
+  /**
+   * Pin this integration to the top of the marketplace grid. Used for
+   * geo/vertical-specific spotlights (e.g. Spanish hospitality POSes for
+   * a Spain-focused tenant) without baking ordering into the catalog
+   * array order itself.
+   */
+  featured?:             boolean;
 }
 
 export interface Tool {

@@ -272,6 +272,27 @@ export const INTEGRATION_CATALOG: IntegrationMeta[] = [
 
   // ─── POS / Restaurant ops (existing) ──────────────────────────────────────
   {
+    id: 'glop',
+    name: 'Glop TPV',
+    icon: '🇪🇸',
+    description: 'Spanish hospitality POS — sales, open orders, products, employee productivity.',
+    // Glop issues Client ID + Client Secret via partner registration
+    // (soporte@glop.es). The wizard renders a 2-field credential form;
+    // the agent is NOT involved in obtaining the credentials — the user
+    // gets them from Glop directly. See src/agents/glop/graph.ts for
+    // the connect flow and src/mcp-servers/glop/server.ts for the tools.
+    authType: 'credentials',
+    category: 'pos',
+    countryHint: 'ES',
+    featured: true,           // pinned to the top of the marketplace
+    comingSoon: false,
+    onboardingComplexity: 'instant',
+    tags: ['pos', 'tpv', 'hostelería', 'restaurante', 'spain', 'glop', 'sales', 'orders'],
+    docsUrl: 'https://apidoc.glop.es/docs/glop-api-rest/',
+    guidance:
+      'Glop\'s REST API is partner-gated. Email soporte@glop.es with your CIF/NIF and business name to receive a Client ID + Secret Key, then paste them here. Once connected, the Glop agent appears in the sidebar.',
+  },
+  {
     id: 'toast',
     name: 'Toast POS',
     icon: '🍞',
