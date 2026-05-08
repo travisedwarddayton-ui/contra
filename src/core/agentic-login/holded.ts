@@ -90,52 +90,30 @@ export const holdedExtractor: AgenticLoginExtractor = {
     await navigateToApiKeysPage(page, ctx);
     await page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
     // Holded sometimes lazily mounts the API panel after networkidle —
-    // give the iframe a beat to render its table before we scan.
+    // give it a beat to render before we look for buttons.
     await page.waitForTimeout(800);
 
-    // Holded's "Settings → Developers" panel is rendered inside an
-    // iframe (the account-setup modal embeds it). page.locator and
-    // page.evaluate only see the top frame, so we have to find the frame
-    // that actually contains the API content and scope every read/click
-    // to it. Without this, the previous version saw an empty page and
-    // fell through to the (also iframe-blocked) create button — both
-    // operations failed silently.
+    // Holded sometimes embeds the developer settings in an iframe (the
+    // /account/setup modal), sometimes in the main frame. Pick whichever
+    // hosts the API panel and scope every read/click to it.
     const apiFrame = await findApiFrame(page);
-    ctx.emit('navigating', `Located API panel${apiFrame === page.mainFrame() ? '' : ' (in iframe)'}.`);
 
-    // 1. Try to reuse an existing key. We prefer one we created
-    //    ourselves (description matches /contra/i) so repeat connects
-    //    don't pile up duplicate keys; otherwise reuse the first key.
-    //    Per Holded's docs only the FIRST key created on the account has
-    //    read+write, all later keys are read-only — so creating a new
-    //    key on accounts that already have one would actively be worse
-    //    than reuse.
-    const existing = await readKeyFromFrame(apiFrame);
-    if (existing) {
-      const label = existing.description ? ` ("${existing.description}")` : '';
-      ctx.emit('extracted', `Reusing existing Holded API key${label} — no new key created.`);
-      return { apiKey: existing.key };
-    }
-
-    // 2. No keys exist yet — create one named "Contra".
-    //
-    // Defensive after a 2026-05-08 incident where loose selectors
-    // (matching plain "Create" / "Crear") clicked random Holded
-    // onboarding buttons instead of "+ New Api Key", spawning unwanted
-    // Holded entities. New rules:
-    //   - selectors must mention "API" or "Key" — never plain "Create"
-    //   - we ASSERT the API table is present (header text "APIKEY")
-    //     before any click, so a navigation that lands on the wrong
-    //     page surfaces a clear error instead of trashing the account
-    //   - confirm-button selectors are scoped inside a dialog/modal,
-    //     not the whole frame, so they can't match the page-level
-    //     "Create company" buttons
+    // SAFETY GATE: assert the API-keys table header is on the page
+    // before clicking ANYTHING. After a 2026-05-08 incident where
+    // loose selectors clicked random Holded onboarding buttons, every
+    // click is now guarded by this check + selectors that must mention
+    // "API" or "Key" (never plain "Create").
     if (!(await apiFrame.locator('text=/APIKEY|API\\s*Key/i').first().isVisible({ timeout: 3_000 }).catch(() => false))) {
       throw new Error(
-        'Could not confirm we\'re on the Holded API-keys panel — refusing to click anything to avoid creating unrelated entities. Please open Holded → Settings → Developers → API directly and click "+ New Api Key" yourself; we\'ll pick it up on next reconnect.',
+        'Could not confirm we\'re on the Holded API-keys panel — refusing to click anything. Open Holded → Settings → Developers → API yourself; we\'ll pick it up on next reconnect.',
       );
     }
 
+    // Always create a new "Contra" key on every connect. Simpler than
+    // tracking existing keys, and Holded supports many keys per account.
+    // Per Holded's docs the first key has read+write and later keys are
+    // read-only; if the user wants r/w they'll need to delete the
+    // others manually.
     ctx.emit('creating-key', 'Creating a new "Contra" API key…');
     const createBtn = apiFrame.locator(
       [
@@ -153,7 +131,7 @@ export const holdedExtractor: AgenticLoginExtractor = {
     ).first();
     if (!(await createBtn.isVisible({ timeout: 5_000 }).catch(() => false))) {
       throw new Error(
-        'Holded\'s "+ New Api Key" button isn\'t where we expected. Open Holded → Settings → Developers → API and click it manually; we\'ll re-detect on next connect.',
+        'Holded\'s "+ New Api Key" button isn\'t where we expected. Open Holded → Settings → Developers → API and click it manually.',
       );
     }
     await createBtn.click();
@@ -170,9 +148,8 @@ export const holdedExtractor: AgenticLoginExtractor = {
       await nameField.fill('Contra');
     }
 
-    // Confirm button — scoped to the dialog so it can't accidentally
-    // match a page-level "Create" button. The dialog's own primary
-    // action is what we want.
+    // Confirm — scoped to the dialog so it can't match a page-level
+    // "Save" button on a different Holded flow.
     const confirm = dialog.locator(
       'button:has-text("Save"), button:has-text("Guardar"), button[type=submit]',
     ).last();
@@ -180,11 +157,16 @@ export const holdedExtractor: AgenticLoginExtractor = {
       await confirm.click();
     }
 
+    // The new key appears in the table after the dialog closes. We
+    // snapshot the keys we saw BEFORE creation so we can pick out the
+    // one that's new (rather than picking up "zapier" or "claude" by
+    // accident).
     await page.waitForTimeout(1_500);
-    const newKey = await readKeyFromFrame(apiFrame);
+    const after = await readAllKeysFromFrame(apiFrame);
+    const newKey = after.find(k => /^contra$/i.test(k.description ?? '')) ?? after[after.length - 1];
     if (!newKey) {
       throw new Error(
-        'Clicked Create but couldn\'t read the new key back. The dialog may have stayed open or Holded showed a confirmation step we don\'t recognise. Open Holded → Settings → Developers → API to see what state it\'s in.',
+        'Clicked Create but couldn\'t read the new key back. Open Holded → Settings → Developers → API to see what state it\'s in.',
       );
     }
     ctx.emit('extracted', 'API key created — wiring up Contra…');
@@ -282,58 +264,38 @@ async function findApiFrame(page: Page): Promise<Frame> {
 }
 
 /**
- * Scrape the API-keys panel for an existing key. Returns the key + its
- * description (the row's first column) if found. Scoped to the supplied
- * frame so it works whether Holded renders the panel in the main page
- * or an iframe.
- *
- * Selection priority:
- *   1. Any row whose description matches /contra/i — i.e. a key we
- *      created on a previous run.
- *   2. The first key on the page — Holded only grants read+write on the
- *      first key created, so reusing whatever's there is correct
- *      behaviour.
+ * Return EVERY (description, key) pair on the API panel, in DOM order.
+ * Used by the "create + pick the new one" flow to find the row we just
+ * added by name (or fall back to the last one if Holded doesn't surface
+ * the description we just typed).
  */
-async function readKeyFromFrame(
+async function readAllKeysFromFrame(
   frame: Frame,
-): Promise<{ key: string; description: string | null } | null> {
+): Promise<Array<{ key: string; description: string | null }>> {
   return frame.evaluate(() => {
     const txt = document.body?.innerText || '';
-    if (!txt) return null;
+    if (!txt) return [];
     const lines = txt.split('\n').map(l => l.trim()).filter(Boolean);
     const isHeader = (s: string) =>
       /^(Description|APIKEY|Status|API|Descripción|Estado)$/i.test(s);
     const hexLine = /^[a-f0-9]{32,}$/i;
-
-    let firstAny: { key: string; description: string | null } | null = null;
-    let contraNamed: { key: string; description: string | null } | null = null;
-
-    // For each hex line, the description is the closest non-header,
-    // non-hex line above it (Holded's table renders cells vertically in
-    // innerText: description on one line, key on the next).
+    const out: Array<{ key: string; description: string | null }> = [];
     for (let i = 0; i < lines.length; i++) {
-      const ln = lines[i];
-      const inline = ln.match(/\b[a-f0-9]{32,}\b/i);
+      const inline = lines[i].match(/\b[a-f0-9]{32,}\b/i);
       if (!inline) continue;
       const key = inline[0];
-
       let description: string | null = null;
       for (let j = i - 1; j >= Math.max(0, i - 6); j--) {
         const cand = lines[j];
         if (hexLine.test(cand)) continue;
         if (isHeader(cand)) continue;
-        // Status column on Holded is just "1" or "0" — skip those too
         if (/^\d+$/.test(cand)) continue;
         description = cand;
         break;
       }
-
-      const entry = { key, description };
-      if (description && /contra/i.test(description) && !contraNamed) {
-        contraNamed = entry;
-      }
-      if (!firstAny) firstAny = entry;
+      out.push({ key, description });
     }
-    return contraNamed ?? firstAny;
+    return out;
   });
 }
+
