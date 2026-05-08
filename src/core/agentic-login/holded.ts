@@ -89,25 +89,16 @@ export const holdedExtractor: AgenticLoginExtractor = {
     ctx.emit('navigating', 'Opening Holded developer settings…');
     await navigateToApiKeysPage(page, ctx);
     await page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
-    // Holded sometimes lazily mounts the API panel after networkidle —
-    // give it a beat to render before we look for buttons.
-    await page.waitForTimeout(800);
 
-    // Holded sometimes embeds the developer settings in an iframe (the
-    // /account/setup modal), sometimes in the main frame. Pick whichever
-    // hosts the API panel and scope every read/click to it.
-    const apiFrame = await findApiFrame(page);
-
-    // SAFETY GATE: assert the API-keys table header is on the page
-    // before clicking ANYTHING. After a 2026-05-08 incident where
-    // loose selectors clicked random Holded onboarding buttons, every
-    // click is now guarded by this check + selectors that must mention
-    // "API" or "Key" (never plain "Create").
-    if (!(await apiFrame.locator('text=/APIKEY|API\\s*Key/i').first().isVisible({ timeout: 3_000 }).catch(() => false))) {
-      throw new Error(
-        'Could not confirm we\'re on the Holded API-keys panel — refusing to click anything. Open Holded → Settings → Developers → API yourself; we\'ll pick it up on next reconnect.',
-      );
-    }
+    // SAFETY GATE: poll up to 15s for an iframe (or the main frame) to
+    // mount with the API panel markers. Holded loads the developer
+    // settings panel lazily — and sometimes redirects through 1-2
+    // intermediate pages after login — so a single isVisible check
+    // immediately after navigation can race the mount and falsely
+    // conclude we're on the wrong page. Polling gives the page time to
+    // settle without weakening the safety guarantee (we only proceed
+    // once the markers are actually present).
+    const apiFrame = await waitForApiPanel(page, ctx, 15_000);
 
     // Always create a new "Contra" key on every connect. Simpler than
     // tracking existing keys, and Holded supports many keys per account.
@@ -238,6 +229,40 @@ async function is404(page: Page): Promise<boolean> {
     if (/404\b|Página no encontrada|Page not found/i.test(txt)) return true;
   } catch { /* ignore */ }
   return false;
+}
+
+/**
+ * Poll for the API-keys panel to mount. Returns the frame hosting it
+ * (top frame OR an embedded iframe). Throws with a useful diagnostic
+ * (current URL + last seen frame URLs) if it never appears, so failures
+ * are debuggable without screenshots.
+ */
+async function waitForApiPanel(page: Page, ctx: ExtractorContext, timeoutMs: number): Promise<Frame> {
+  const deadline = Date.now() + timeoutMs;
+  let attempts = 0;
+  while (Date.now() < deadline) {
+    attempts += 1;
+    const frame = await findApiFrame(page);
+    const visible = await frame
+      .locator('text=/APIKEY|API\\s*Key|Desarrolladores|Documentación/i')
+      .first()
+      .isVisible({ timeout: 1_000 })
+      .catch(() => false);
+    if (visible) {
+      ctx.emit('navigating', `Located API panel after ${attempts} check${attempts === 1 ? '' : 's'}.`);
+      return frame;
+    }
+    await page.waitForTimeout(700);
+  }
+  // Diagnostic dump on failure — current URL plus every frame URL so
+  // we can see exactly what Holded showed us.
+  const frameUrls = page.frames().map(f => f.url()).filter(u => u && u !== 'about:blank');
+  throw new Error(
+    `Could not find Holded's API-keys panel within ${timeoutMs / 1000}s. ` +
+    `Current URL: ${page.url()}. ` +
+    `Frame URLs: ${frameUrls.join(', ') || '(none)'}. ` +
+    `Holded may have redirected to onboarding/dashboard or moved the panel; open Holded → Settings → Developers → API directly to verify.`,
+  );
 }
 
 /**

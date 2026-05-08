@@ -146,6 +146,10 @@
           if (window.opener) {
             try { window.opener.postMessage({ type: 'contra-remote-browser', sessionId, integrationId, ok: false, error: message }, location.origin); } catch {}
           }
+          // Auto-close on failure too — the user shouldn't have to dismiss
+          // the popup manually. The error is already surfaced to the
+          // opener via postMessage; the marketplace shows it there.
+          setTimeout(() => window.close(), 4000);
         }
       } catch {}
     };

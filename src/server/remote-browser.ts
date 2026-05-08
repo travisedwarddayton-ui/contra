@@ -301,6 +301,11 @@ async function onConnection(ws: WebSocket, sessionId: string): Promise<void> {
       console.error(`[remote-browser ${sessionId.slice(0,8)}] extraction failed: ${err?.message ?? err}`);
       state.status = 'failed';
       broadcast(state, { stage: 'failed', message: err?.message ?? `Could not complete the connection.` });
+      // Reap the browser session after a brief delay so the popup has
+      // time to flush the SSE error message before its own auto-close.
+      // Without this, failed sessions would linger until the idle reaper
+      // took them at 10 min — wasting Browserless capacity.
+      setTimeout(() => { void teardown(state); }, 5000);
     });
   }
 }
