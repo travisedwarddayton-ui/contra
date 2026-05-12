@@ -292,6 +292,80 @@ server.registerTool(
   },
 );
 
+// ---- delete_event ---------------------------------------------------------
+//
+// RECONCILER PRIMITIVE (Travis 2026-05-12).
+//
+// Single-event delete with defense-in-depth: before calling
+// events.delete, we re-fetch the event and verify its description
+// contains one of the agent-author markers (Source: WeekPlan or
+// Source: Calendar agent optimisation). If not, the call returns
+// isError + reason="not_agent_authored" and refuses. This is the same
+// safety filter the higher-level reconciler enforces — defense in
+// depth means it's also enforced at the point of action, so a buggy
+// caller can't ever talk us into deleting a user-owned event.
+//
+// `allow_user_owned: true` is the explicit (logged) escape hatch for
+// the rare case the user manually invokes "delete this event for me".
+
+const RECON_MARKERS = ['Source: WeekPlan', 'Source: Calendar agent optimisation'];
+
+server.registerTool(
+  'delete_event',
+  {
+    title: 'Delete a calendar event (agent-authored guard)',
+    description:
+      'Delete a single Google Calendar event by id. SAFETY: by default, refuses to delete an event ' +
+      'whose description does not contain "Source: WeekPlan" or "Source: Calendar agent optimisation" ' +
+      '(returns isError, reason="not_agent_authored"). This makes it safe for the reconciler to drive ' +
+      'bulk deletes without risk of touching user-owned events. Pass allow_user_owned=true ONLY when ' +
+      'the user explicitly asked to delete a specific event.',
+    inputSchema: {
+      calendarId:       z.string().optional().describe('Calendar id. Default: "primary".'),
+      eventId:          z.string().describe('Google Calendar event id.'),
+      allow_user_owned: z.boolean().optional().describe('Skip the agent-author guard. Default false.'),
+    },
+  },
+  async ({ calendarId, eventId, allow_user_owned }) => {
+    const cal   = calClient();
+    const calId = calendarId ?? 'primary';
+    if (!allow_user_owned) {
+      let desc = '';
+      try {
+        const e = await cal.events.get({ calendarId: calId, eventId });
+        desc = String(e.data.description ?? '');
+      } catch (err: any) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ reason: 'fetch_failed', message: err?.message ?? String(err) }) }],
+        };
+      }
+      const isAgent = RECON_MARKERS.some((m) => desc.includes(m));
+      if (!isAgent) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({
+            reason:  'not_agent_authored',
+            message: `Refusing to delete event ${eventId} — description does not contain an agent-author marker. Pass allow_user_owned=true to override.`,
+            eventId,
+          }) }],
+        };
+      }
+    } else {
+      process.stderr.write(`[mcp-google-calendar] delete_event allow_user_owned=true accepted for ${eventId}\n`);
+    }
+    try {
+      await cal.events.delete({ calendarId: calId, eventId });
+    } catch (err: any) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ reason: 'delete_failed', message: err?.message ?? String(err), eventId }) }],
+      };
+    }
+    return { content: [{ type: 'text', text: JSON.stringify({ deleted: true, eventId }) }] };
+  },
+);
+
 // ---- purge_self_authored_events ------------------------------------------
 //
 // RECONCILER PRIMITIVE (Travis 2026-05-12).

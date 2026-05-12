@@ -114,7 +114,28 @@ export interface CanonicalWeekPlan {
    *  a future revision changes outputs. */
   modelUsed:     string;
   objectives:    CanonicalWeekObjective[];
+  /** TARGET STATE. The COMPLETE set of agent-authored calendar events
+   *  that should exist after this plan reconciles. Travis 2026-05-12:
+   *  "the outcome is the purpose of the plan, it seems the plan is
+   *  bad." A plan that only describes additions is additive, not
+   *  reconciling; the calendar drifts. Blocks here are the target.
+   *  The reconciler diffs this against the live calendar:
+   *    - existing agent-authored events not in blocks[] → DELETE
+   *    - target blocks not on the calendar → CREATE
+   *    - matched (title + ±5min start) → KEEP
+   *  User-owned events (real meetings, invites) are NEVER touched
+   *  regardless of whether they appear in blocks[]. */
   blocks:        CanonicalWeekBlock[];
+  /** Real (non-self-authored) events the planner read for overlap
+   *  constraint. The reconciler re-reads the live calendar at apply
+   *  time so this is informational — but persisting it lets the UI
+   *  render "here's what I planned around". */
+  preservedEvents: Array<{
+    eventId:  string;
+    title:    string;
+    startISO: string;
+    endISO:   string;
+  }>;
   dependencies:  WeekPlanDependency[];
   /** Count of signals the planner considered (open commitments + actions
    *  + holded invoices + recurring patterns). The denominator for
@@ -132,10 +153,32 @@ export interface CanonicalWeekPlan {
    *  "Heavy Tuesday afternoon, deep work clustered Wed AM, Friday
    *  reserved for unfinished follow-ups…" */
   rationale:     string;
-  /** 'proposed' until apply_week_plan succeeds for ≥1 block;
-   *  'applied' once at least one block lands on Calendar;
+  /** 'proposed' until reconcile_week succeeds;
+   *  'applied' once the reconciler has run for this plan;
    *  'superseded' when a later plan for the same weekStartISO exists. */
   status:        'proposed' | 'applied' | 'superseded';
+}
+
+/**
+ * The agent-marker substring written into every block's description
+ * so the reconciler can distinguish "agent-owned" (eligible for
+ * delete) from "user-owned" (NEVER touched). Centralised here so the
+ * planner, the apply layer, and the safety filters can't drift.
+ *
+ * IMPORTANT: any change to this string is a breaking change —
+ * historical events stop being recognised as agent-owned. Append a
+ * new marker rather than editing the old one.
+ */
+export const AGENT_AUTHORED_MARKERS = [
+  'Source: WeekPlan',                      // current — written by the planner
+  'Source: Calendar agent optimisation',   // legacy — pre-planner self-authored blocks
+] as const;
+
+/** True iff the description marks this event as agent-authored.
+ *  The reconciler's hard scope filter. */
+export function isAgentAuthored(description: string | null | undefined): boolean {
+  const d = description ?? '';
+  return AGENT_AUTHORED_MARKERS.some((m) => d.includes(m));
 }
 
 /**

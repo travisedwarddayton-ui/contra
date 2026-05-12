@@ -227,7 +227,7 @@ const CALENDAR_TOOLS: Tool[] = [
       'invoices with due dates, recurring patterns, and existing calendar events. Produces a structured ' +
       'WeekPlan (objectives → blocks → dependencies + per-block rationale) that has been programmatically ' +
       'validated (no cycles, no overlap with real meetings, working-hours, deadline-respect, ≥ 20-char ' +
-      'rationale per block). Does NOT write to Google Calendar — you call apply_week_plan(planId) for that. ' +
+      'rationale per block). Does NOT write to Google Calendar — you call reconcile_week(planId) for that. ' +
       'Use this as step 1 of every REBUILD flow. Returns the plan + planId. The plan is also persisted to ' +
       'Mongo so get_week_plan can retrieve it later.',
     input_schema: {
@@ -253,12 +253,16 @@ const CALENDAR_TOOLS: Tool[] = [
     },
   },
   {
-    name: 'apply_week_plan',
+    name: 'reconcile_week',
     description:
-      'WRITE the DAG to Google Calendar. Given a planId returned by plan_week, creates one calendar event ' +
-      'per block via the conflict-checked create_event tool. Per-block status flips to "written" (success), ' +
-      '"conflicted" (gate refused — usually means a real event landed in that slot since the plan was built), ' +
-      'or "failed" (other error). Idempotent — already-written blocks are skipped. Returns per-block outcomes.',
+      'RECONCILE the calendar to the target state in a WeekPlan. Given a planId, reads the live calendar, ' +
+      'computes diff vs plan.blocks (the target state), then: DELETES every existing agent-authored event ' +
+      'not in the target, CREATES every target block not on the calendar, KEEPS already-matched ones. ' +
+      'User-owned events (real meetings, invites) are NEVER touched — the marker-guarded delete_event tool ' +
+      're-verifies the agent-author marker server-side as defense in depth. After this returns, the calendar ' +
+      'EQUALS plan.blocks ∪ user-owned events. Idempotent: re-running over the same plan is a no-op. Returns ' +
+      'per-event outcomes with counts: created / deleted / kept / preserved / failed. THESE counts are the ' +
+      'user-visible outcome — report them, not internal structure.',
     input_schema: {
       type: 'object',
       properties: {
@@ -772,9 +776,9 @@ export async function executeTool(
       return rest;
     }
 
-    case 'apply_week_plan': {
-      const { invokeApplyWeekPlan } = await import('./google-calendar/graph.js');
-      return await invokeApplyWeekPlan(tenantId as TenantId, String(input.plan_id));
+    case 'reconcile_week': {
+      const { invokeReconcileWeek } = await import('./google-calendar/graph.js');
+      return await invokeReconcileWeek(tenantId as TenantId, String(input.plan_id));
     }
 
     case 'purge_self_authored_events': {

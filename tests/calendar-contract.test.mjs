@@ -647,13 +647,13 @@ describe('C2-C5 — Calendar prompt is multi-source and write-on-confirmation', 
       'must reject B-depends-on-A when B starts before A ends');
   });
 
-  it('C15 — plan_week / get_week_plan / apply_week_plan exposed in agent tool registry', async () => {
+  it('C15 — plan_week / get_week_plan / reconcile_week exposed in agent tool registry', async () => {
     const { readFileSync } = await import('node:fs');
     const src = readFileSync(
       '/Users/travisdayton/code/contra/src/agents/tools.ts',
       'utf8',
     );
-    for (const tool of ['plan_week', 'get_week_plan', 'apply_week_plan']) {
+    for (const tool of ['plan_week', 'get_week_plan', 'reconcile_week']) {
       assert.match(src, new RegExp(`name:\\s*'${tool}'`),
         `${tool} must be in CALENDAR_TOOLS`);
       assert.match(src, new RegExp(`case '${tool}'`),
@@ -661,7 +661,7 @@ describe('C2-C5 — Calendar prompt is multi-source and write-on-confirmation', 
     }
   });
 
-  it('C16 — Calendar agent prompt: rebuild flow uses plan_week + apply_week_plan, NOT a create loop', async () => {
+  it('C16 — Calendar agent prompt: rebuild flow uses plan_week + reconcile_week (target-state, not additive)', async () => {
     const { readFileSync } = await import('node:fs');
     const src = readFileSync(
       '/Users/travisdayton/code/contra/src/agents/provisioner.ts',
@@ -669,13 +669,128 @@ describe('C2-C5 — Calendar prompt is multi-source and write-on-confirmation', 
     );
     assert.match(src, /plan_week/,
       'rebuild flow must call plan_week');
-    assert.match(src, /apply_week_plan/,
-      'rebuild flow must call apply_week_plan');
+    assert.match(src, /reconcile_week/,
+      'rebuild flow must call reconcile_week (not legacy apply_week_plan)');
     assert.match(src, /ENGINEER the calendar/i,
       'prompt must cite Travis\'s engineering directive');
-    // "Show the DAG" step is the critical user-trust gate — pin it
-    assert.match(src, /SHOW THE DAG|Plan <planId>/i,
-      'rebuild flow must show the DAG to the user before applying');
+    assert.match(src, /outcome IS the purpose of the plan/i,
+      'prompt must cite Travis 2026-05-12 directive on outcome vs structure');
+    // Pin the show-target-state step
+    assert.match(src, /SHOW THE TARGET STATE|TARGET STATE|Target state/,
+      'rebuild flow must show the target state to the user before reconciling');
+    // Anti-regression: the rebuild flow must NOT call purge separately
+    // (purge is subsumed by reconcile's delete pass)
+    assert.doesNotMatch(src, /Flow \(FOUR steps[\s\S]{0,200}purge_self_authored_events/,
+      'rebuild flow should be 3 steps now (purge is part of reconcile)');
+  });
+
+  it('C17 — MCP delete_event has marker-guard defense-in-depth', async () => {
+    // Travis 2026-05-12 reconciler: deletion is bulk + automated. The
+    // safety filter (only delete agent-authored events) must run at
+    // the point of action, not just at the diff layer. delete_event
+    // re-fetches the event and verifies the marker before deleting.
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(
+      '/Users/travisdayton/code/contra/src/mcp-servers/google-calendar/server.ts',
+      'utf8',
+    );
+    assert.match(src, /registerTool\(\s*['"]delete_event['"]/,
+      'MCP must register delete_event');
+    assert.match(src, /not_agent_authored/,
+      'delete_event must return reason="not_agent_authored" when guard fires');
+    assert.match(src, /allow_user_owned/,
+      'delete_event must expose an allow_user_owned escape hatch');
+    // Order: the marker fetch+check must run BEFORE events.delete
+    const deleteBlockStart = src.indexOf("'delete_event'");
+    assert.ok(deleteBlockStart > 0);
+    const block = src.slice(deleteBlockStart);
+    const getIdx    = block.indexOf('events.get');
+    const deleteIdx = block.indexOf('events.delete');
+    assert.ok(getIdx > 0 && deleteIdx > getIdx,
+      'delete_event must events.get (to read marker) BEFORE events.delete');
+  });
+
+  it('C18 — Pure diff reconciler: matches title+time, deletes orphan agent-owned, NEVER deletes user-owned', async () => {
+    // The user-visible-outcome guarantee — Travis 2026-05-12: plan
+    // quality is judged by outcome, and the outcome is whatever this
+    // pure function computes. Test it exhaustively.
+    const { reconcileWeek, MATCH_START_TOLERANCE_MS } = await import('../src/agents/calendar/reconcile-week.ts');
+
+    const agentDesc = 'why now\n\nSource: WeekPlan plan_x/blk_1';
+    const userDesc  = 'No marker — this is a real meeting';
+
+    // Case 1: existing agent-owned event matches a target → KEEP
+    const matchSame = reconcileWeek({
+      existing: [{ eventId: 'e1', title: 'Deep work: BAYER', description: agentDesc, startISO: '2026-05-11T09:00:00+02:00', endISO: '2026-05-11T11:00:00+02:00' }],
+      target:   [{ blockId: 'b1', objectiveId: 'o1', title: 'Deep work: BAYER', startISO: '2026-05-11T09:00:00+02:00', endISO: '2026-05-11T11:00:00+02:00', description: '', dependsOn: [], unblocks: [], rationale: 'x', status: 'planned', eventId: null }],
+    });
+    assert.equal(matchSame.toKeep.length, 1, 'identical title+time must KEEP');
+    assert.equal(matchSame.toCreate.length, 0);
+    assert.equal(matchSame.toDelete.length, 0);
+
+    // Case 2: tolerant match — ±5min start counts as same
+    const matchClose = reconcileWeek({
+      existing: [{ eventId: 'e1', title: 'Deep work: BAYER', description: agentDesc, startISO: '2026-05-11T09:00:00+02:00', endISO: '2026-05-11T11:00:00+02:00' }],
+      target:   [{ blockId: 'b1', objectiveId: 'o1', title: 'Deep work: BAYER', startISO: '2026-05-11T09:03:00+02:00', endISO: '2026-05-11T11:00:00+02:00', description: '', dependsOn: [], unblocks: [], rationale: 'x', status: 'planned', eventId: null }],
+    });
+    assert.equal(matchClose.toKeep.length, 1, '±5min start must still match (tolerant rule)');
+
+    // Case 3: agent-owned event NOT in target → DELETE
+    const orphan = reconcileWeek({
+      existing: [{ eventId: 'e1', title: 'Old block', description: agentDesc, startISO: '2026-05-11T09:00:00+02:00', endISO: '2026-05-11T10:00:00+02:00' }],
+      target:   [],
+    });
+    assert.equal(orphan.toDelete.length, 1, 'orphan agent-owned event must be in toDelete');
+    assert.equal(orphan.toDelete[0].eventId, 'e1');
+
+    // Case 4: USER-OWNED event NEVER in toDelete — even if missing from target
+    const userOnly = reconcileWeek({
+      existing: [{ eventId: 'real1', title: 'Customer call', description: userDesc, startISO: '2026-05-11T10:00:00+02:00', endISO: '2026-05-11T11:00:00+02:00' }],
+      target:   [],
+    });
+    assert.equal(userOnly.toDelete.length, 0,
+      'user-owned event MUST NOT be in toDelete (defense-in-depth invariant)');
+    assert.equal(userOnly.preserved.length, 1,
+      'user-owned event must be in preserved[]');
+
+    // Case 5: target block with no matching existing → CREATE
+    const newTarget = reconcileWeek({
+      existing: [],
+      target:   [{ blockId: 'b1', objectiveId: 'o1', title: 'New block', startISO: '2026-05-11T09:00:00+02:00', endISO: '2026-05-11T10:00:00+02:00', description: '', dependsOn: [], unblocks: [], rationale: 'x', status: 'planned', eventId: null }],
+    });
+    assert.equal(newTarget.toCreate.length, 1, 'target block with no existing match must be in toCreate');
+
+    // Case 6: literal duplicates on the calendar + target with ONE block of that title
+    //         → KEEP one, DELETE the others
+    const dupes = reconcileWeek({
+      existing: [
+        { eventId: 'a', title: 'Email triage', description: agentDesc, startISO: '2026-05-11T08:30:00+02:00', endISO: '2026-05-11T08:45:00+02:00' },
+        { eventId: 'b', title: 'Email triage', description: agentDesc, startISO: '2026-05-11T08:30:00+02:00', endISO: '2026-05-11T08:45:00+02:00' },
+      ],
+      target: [
+        { blockId: 'b1', objectiveId: 'o1', title: 'Email triage', startISO: '2026-05-11T08:30:00+02:00', endISO: '2026-05-11T08:45:00+02:00', description: '', dependsOn: [], unblocks: [], rationale: 'x', status: 'planned', eventId: null },
+      ],
+    });
+    assert.equal(dupes.toKeep.length,   1, 'one duplicate matches the target → kept');
+    assert.equal(dupes.toDelete.length, 1, 'the other duplicate is orphaned → deleted');
+    assert.equal(dupes.toCreate.length, 0, 'nothing to create');
+
+    // Case 7: invariant — defense-in-depth assertion never fires
+    //         on well-formed input
+    assert.equal(typeof MATCH_START_TOLERANCE_MS, 'number');
+  });
+
+  it('C19 — Plan persists the target-state shape (blocks[] + preservedEvents[])', async () => {
+    // The plan IS the target. blocks[] must mean "what the calendar
+    // should look like after apply", not "what to add". preservedEvents
+    // captures the user-owned events the planner observed for audit.
+    const wp = await import('../src/core/canonical/week-plan.ts');
+    assert.equal(typeof wp.isAgentAuthored, 'function');
+    assert.equal(wp.isAgentAuthored('Source: WeekPlan plan_x/blk_1'), true);
+    assert.equal(wp.isAgentAuthored('Source: Calendar agent optimisation'), true);
+    assert.equal(wp.isAgentAuthored('Some real meeting description'), false);
+    assert.equal(wp.isAgentAuthored(null), false);
+    assert.equal(wp.isAgentAuthored(undefined), false);
   });
 
   it('Calendar agent uses Haiku (latency-sensitive)', async () => {

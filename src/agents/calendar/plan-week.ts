@@ -53,6 +53,7 @@ import {
   WEEK_PLAN_MIN_BLOCK_RATIONALE_CHARS,
   WEEK_PLAN_DEFAULT_WORKDAY_START_HOUR,
   WEEK_PLAN_DEFAULT_WORKDAY_END_HOUR,
+  isAgentAuthored,
 } from '../../core/canonical/week-plan.js';
 
 const PLANNER_MODEL = 'claude-opus-4-7';
@@ -65,12 +66,13 @@ interface GatheredSignals {
   commitments: Array<{ commitmentId: string; text: string; direction: 'outbound'|'inbound'; dueAt: Date | null; sourceMessageId: string }>;
   actionItems: Array<{ actionId: string; text: string; ownedByMe: boolean; dueAt: Date | null; sourceMessageId: string }>;
   invoices:    Array<{ transactionId: string; description: string | null; reference: string | null; amount: number; dueDate: Date | null; partyName: string | null }>;
-  existingEvents: Array<{ eventId: string; title: string; startISO: string; endISO: string; isSelfAuthored: boolean }>;
+  /** Every event in the target week, partitioned by ownership.
+   *  agentOwned can be kept (include in target) or dropped (omit
+   *  from target — the reconciler will delete). userOwned cannot
+   *  be touched and constrains overlap. */
+  existingEvents: Array<{ eventId: string; title: string; startISO: string; endISO: string; isAgentOwned: boolean }>;
   recurringPatterns: Array<{ pattern: string; weekdayHour: string }>;  // e.g. {pattern: "Weekly review", weekdayHour: "Fri 16:00"}
 }
-
-const SELF_AUTHOR_MARKER = 'Source: Calendar agent optimisation';
-const PLAN_DERIVED_MARKER = 'Source: WeekPlan';
 
 /** Gather every signal the planner needs. Pure DB reads. */
 async function gatherSignals(args: {
@@ -114,12 +116,11 @@ async function gatherSignals(args: {
   ]);
 
   const existingEvents = eventsRaw.map((e: any) => ({
-    eventId:        String(e.eventId),
-    title:          String(e.title ?? ''),
-    startISO:       (e.startsAt instanceof Date ? e.startsAt : new Date(e.startsAt)).toISOString(),
-    endISO:         (e.endsAt   instanceof Date ? e.endsAt   : new Date(e.endsAt)).toISOString(),
-    isSelfAuthored: String(e.description ?? '').includes(SELF_AUTHOR_MARKER)
-                  || String(e.description ?? '').includes(PLAN_DERIVED_MARKER),
+    eventId:      String(e.eventId),
+    title:        String(e.title ?? ''),
+    startISO:     (e.startsAt instanceof Date ? e.startsAt : new Date(e.startsAt)).toISOString(),
+    endISO:       (e.endsAt   instanceof Date ? e.endsAt   : new Date(e.endsAt)).toISOString(),
+    isAgentOwned: isAgentAuthored(e.description ?? ''),
   }));
 
   // Recurring patterns — look at the last 28d and find titles that
@@ -182,37 +183,60 @@ async function gatherSignals(args: {
 // LLM proposal
 // ───────────────────────────────────────────────────────────────────────────
 
-const PLAN_SYSTEM_PROMPT = `You are a week-engineering planner. The user gives you a target week (Monday → Sunday) plus the signals that are open for that week: commitments, action items, invoices with due dates, recurring patterns from prior weeks, and the events ALREADY on the calendar (which you must NOT overlap).
+const PLAN_SYSTEM_PROMPT = `You are a week-engineering reconciler. Your blocks[] describes the COMPLETE target state of the user's calendar after this plan applies — every event that should exist this week as a result of your engineering.
 
-Your job is to produce a structured WeekPlan via the propose_week_plan tool. The plan has three layers:
+CRITICAL — what blocks[] means:
+
+After your plan reconciles, the user's calendar will be made to MATCH your blocks[]:
+  • Any existing agent-owned event that appears in your blocks[] (same title + same start time, ±5 min) → KEPT
+  • Any existing agent-owned event NOT in your blocks[] → DELETED
+  • Any block in blocks[] not already on the calendar → CREATED
+  • User-owned events (real meetings, invites) → NEVER touched, regardless of whether you include them
+
+So: if you want to keep a previously-scheduled agent-owned block (e.g., a recurring deep-work slot you wrote last week), you MUST include it in blocks[]. If you omit it, it gets deleted.
+
+You DO NOT include user-owned events in blocks[] — those are not yours to schedule. They appear in the input as constraints: your blocks[] must not overlap them.
+
+Inputs you'll receive:
+  • Open commitments (source signal for objectives)
+  • Open action items (source signal for objectives)
+  • Holded invoices with due dates (financial deadlines)
+  • Recurring patterns from prior 28 days (rhythm — preserve these by emitting them as blocks if they're still useful)
+  • EXISTING CALENDAR EVENTS, each tagged isAgentOwned=true|false:
+       - isAgentOwned=true  → you can keep (re-emit identically) or drop (omit from blocks[])
+       - isAgentOwned=false → user-owned. NEVER overlap. NEVER include in blocks[].
+
+Output via the propose_week_plan tool:
 
   objectives — the top 3 to 5 outcomes the user is actually trying to ship this week. Each objective:
-    • must point to at least one source signal (commitmentId / actionId / transactionId) UNLESS source='recurring' or 'manual'
-    • has an estimated total hours of focused work (estimatedHours)
-    • carries an importance 1..5 (1=background, 5=must-ship)
-    • carries a one-sentence rationale (why this is on the list this week)
+    • must point to ≥ 1 source signal (commitmentId / actionId / transactionId) UNLESS source='recurring' or 'manual'
+    • has estimated total hours of focused work (estimatedHours)
+    • carries importance 1..5 (1=background, 5=must-ship)
+    • carries a one-sentence rationale
 
-  blocks — concrete time-slots that serve those objectives. Each block:
-    • [startISO, endISO] in the user's timezone (use the timezone you see on existing events; default Europe/Madrid)
+  blocks — THE TARGET STATE. The complete set of agent-authored events the calendar should contain after apply. Each block:
+    • [startISO, endISO] with timezone offset (use the timezone you see on existing events; default Europe/Madrid)
     • title (≤ 80 chars)
-    • description (multi-line, see schema)
-    • dependsOn (array of blockIds — empty if this block can run anytime in the window)
+    • description (multi-line: line 1 = WHY now, blank, "Source: WeekPlan {planId}/{blockId}" — the platform stamps the planId, you supply the blockId in the description placeholder)
+    • dependsOn (array of blockIds — empty if independent)
     • rationale (≥ 20 chars, three parts: WHY this day, WHY this time, WHY this length)
-    • DO NOT overlap any existingEvent in the input
+    • DO NOT overlap any user-owned existingEvent
     • DO stay within working hours (default 08:00-19:00)
-    • DO respect deadlines (if an objective has deadlineISO, all blocks for it must end before that)
+    • DO respect objective.deadlineISO
     • Total blocks ≤ ${WEEK_PLAN_MAX_BLOCKS}
 
-  dependencies — explicit "block A must finish before block B starts" edges. Example: a "Draft BAYER memo" block must finish before a "Send memo to BAYER" block starts.
+  dependencies — explicit "block A must finish before block B" edges.
 
 Hard rules:
-  1. NEVER fabricate an objective. Every objective must trace back to a signal in the input (sourceRefs). Recurring + manual are the only exceptions.
-  2. NEVER schedule a block that overlaps an existingEvent. They are fixed points.
-  3. NEVER schedule a block outside working hours. The user is not a robot.
-  4. EVERY block needs a non-trivial rationale. "Deep work on Mon morning" is not a rationale; "Closing BAYER renewal — Tuesday is the deadline, Monday morning is the only fresh-context block before two days of meetings" is.
-  5. Drop signals that don't fit (signalsDropped[]) — with a reason. It's better to surface 5 dropped items honestly than to over-pack.
+  1. NEVER fabricate an objective. Every one points back to a signal.
+  2. NEVER overlap a user-owned event.
+  3. NEVER schedule outside working hours.
+  4. EVERY block needs a non-trivial rationale. "Deep work on Monday" is not a rationale.
+  5. Drop signals that don't fit (signalsDropped[]) — with reasons. Better to drop 5 honestly than to over-pack.
+  6. If the input shows agent-owned events that are LITERAL DUPLICATES (same title, same start time, multiple copies), DO NOT preserve them. Emit at most ONE block with that title+time. The reconciler will delete the duplicates.
+  7. **DO NOT add blocks that duplicate the PURPOSE of existing user-owned events.** If a user-owned event already occupies a slot AND its title/description suggests it already serves your intended purpose (e.g., user-owned "Deep work" 09:00-11:00 Wed and you wanted to add "Deep work: Project focus" 09:00-12:00 Wed), DO NOT emit your block — the user is already doing that work in that slot. Either pick a DIFFERENT day (one without an existing similar user-owned block), pick a NON-OVERLAPPING time, or drop the objective with a reason like "Wed already has user-scheduled Deep work — wouldn't add value to overlap." Adding a redundant block is wasted calendar real estate.
 
-Think like a chief of staff who has 1 hour to plan the user's week. Quality over quantity.`;
+Think like a chief of staff who has 1 hour to set the user's week. Your blocks[] IS what the calendar will look like. Quality over quantity — 4 sharp blocks beat 12 generic holds.`;
 
 function buildUserMessage(args: {
   weekStartISO: string;
@@ -247,9 +271,30 @@ function buildUserMessage(args: {
   }
   lines.push('');
 
-  lines.push(`EXISTING CALENDAR EVENTS IN WINDOW (${signals.existingEvents.length} — DO NOT OVERLAP):`);
-  for (const ev of signals.existingEvents) {
-    lines.push(`  • ${ev.startISO}  →  ${ev.endISO}   "${ev.title}"${ev.isSelfAuthored ? ' (self-authored — eligible for replacement)' : ''}`);
+  const userOwned  = signals.existingEvents.filter(e => !e.isAgentOwned);
+  const agentOwned = signals.existingEvents.filter(e =>  e.isAgentOwned);
+  lines.push(`USER-OWNED EVENTS (${userOwned.length} — NEVER OVERLAP, NEVER INCLUDE IN blocks[]):`);
+  for (const ev of userOwned) {
+    lines.push(`  • ${ev.startISO}  →  ${ev.endISO}   "${ev.title}"`);
+  }
+  lines.push('');
+  lines.push(`AGENT-OWNED EVENTS CURRENTLY ON CALENDAR (${agentOwned.length} — keep or drop):`);
+  for (const ev of agentOwned) {
+    lines.push(`  • ${ev.startISO}  →  ${ev.endISO}   "${ev.title}"`);
+  }
+  // Surface literal duplicates explicitly so the planner can't miss them.
+  const dupKeyCount = new Map<string, number>();
+  for (const ev of agentOwned) {
+    const key = ev.title.trim().toLowerCase() + '|' + ev.startISO;
+    dupKeyCount.set(key, (dupKeyCount.get(key) ?? 0) + 1);
+  }
+  const dups = Array.from(dupKeyCount.entries()).filter(([, n]) => n > 1);
+  if (dups.length > 0) {
+    lines.push(`  ⚠ LITERAL DUPLICATES DETECTED (same title + same start, multiple copies):`);
+    for (const [key, n] of dups) {
+      lines.push(`    × ${n} copies of: ${key}`);
+    }
+    lines.push(`  When you emit blocks[], include AT MOST ONE block per duplicate — the reconciler will delete the rest.`);
   }
   lines.push('');
 
@@ -380,7 +425,9 @@ export interface ValidationResult {
  */
 export function validateProposedPlan(args: {
   proposed:       ProposedWeekPlan;
-  existingEvents: GatheredSignals['existingEvents'];
+  /** Existing calendar events, partitioned. Backwards-compat: accepts
+   *  the legacy `isSelfAuthored` field as a synonym for isAgentOwned. */
+  existingEvents: Array<{ eventId: string; title: string; startISO: string; endISO: string; isAgentOwned?: boolean; isSelfAuthored?: boolean }>;
   workdayStartHour?: number;
   workdayEndHour?:   number;
 }): ValidationResult {
@@ -412,18 +459,31 @@ export function validateProposedPlan(args: {
       errors.push({ code: 'invalid_range', blockId: b.blockId, message: `bad [start, end]: ${b.startISO} → ${b.endISO}` });
       continue;
     }
-    // Working hours (local-time semantics — we use UTC components since
-    // ISO carries the offset; in practice the existing events are in
-    // the same tz and the LLM is asked to use that tz).
-    const startH = start.getHours();
-    const endH   = end.getHours() + (end.getMinutes() > 0 ? 1 : 0);
-    if (startH < startHour || endH > endHour) {
-      errors.push({ code: 'outside_hours', blockId: b.blockId, message: `[${b.startISO} → ${b.endISO}] outside ${startHour}-${endHour}h workday` });
+    // Working hours — LOCAL time, parsed directly from the ISO string
+    // so we don't depend on the Node process's TZ (the container runs
+    // UTC; an ISO of "09:00:00+02:00" must be read as 09:00 local, not
+    // 07:00 UTC). Regex: T(HH):(MM) before the offset.
+    const localHM = (iso: string): [number, number] | null => {
+      const m = iso.match(/T(\d{2}):(\d{2})/);
+      return m ? [parseInt(m[1], 10), parseInt(m[2], 10)] : null;
+    };
+    const sH = localHM(b.startISO);
+    const eH = localHM(b.endISO);
+    if (sH && eH) {
+      const startLocalH = sH[0];
+      const endLocalH   = eH[0] + (eH[1] > 0 ? 1 : 0);
+      if (startLocalH < startHour || endLocalH > endHour) {
+        errors.push({ code: 'outside_hours', blockId: b.blockId, message: `[${b.startISO} → ${b.endISO}] outside ${startHour}-${endHour}h local workday` });
+      }
     }
-    // Overlap with REAL existing events (self-authored events are
-    // eligible to be replaced, so they don't count as overlap).
+    // Overlap with USER-OWNED events only. Agent-owned events are
+    // eligible for replacement (the reconciler will delete them if
+    // they're not in target). Backwards-compat: treat the legacy
+    // isSelfAuthored field as a synonym for isAgentOwned so older
+    // callers / fixtures still validate.
     for (const ev of args.existingEvents) {
-      if (ev.isSelfAuthored) continue;
+      const agentOwned = ev.isAgentOwned ?? ev.isSelfAuthored ?? false;
+      if (agentOwned) continue;
       const evStart = new Date(ev.startISO).getTime();
       const evEnd   = new Date(ev.endISO).getTime();
       if (evStart < end.getTime() && evEnd > start.getTime()) {
@@ -623,6 +683,12 @@ export async function planWeek(opts: {
     reason: d.reason,
   }));
 
+  // Snapshot of user-owned events the planner observed — persisted so
+  // the UI can show "I planned around these".
+  const preservedEvents = signals.existingEvents
+    .filter((e) => !e.isAgentOwned)
+    .map((e) => ({ eventId: e.eventId, title: e.title, startISO: e.startISO, endISO: e.endISO }));
+
   const plan: CanonicalWeekPlan = {
     planId,
     tenantId:      opts.tenantId,
@@ -632,6 +698,7 @@ export async function planWeek(opts: {
     modelUsed:     PLANNER_MODEL,
     objectives,
     blocks,
+    preservedEvents,
     dependencies,
     signalsConsidered: total,
     signalsDropped:    proposed.signalsDropped ?? [],

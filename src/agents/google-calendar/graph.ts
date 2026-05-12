@@ -312,98 +312,204 @@ export async function invokeCreateEvent(
 // next apply).
 
 import { getTenantDb } from '../../core/db/mongo.js';
-import type { CanonicalWeekPlan, CanonicalWeekBlock } from '../../core/canonical/week-plan.js';
+import type { CanonicalWeekPlan } from '../../core/canonical/week-plan.js';
+import { reconcileWeek, type ExistingCalendarEvent } from '../calendar/reconcile-week.js';
 
-export interface ApplyWeekPlanResult {
-  planId:      string;
-  written:     number;
-  skipped:     number;     // already had eventId
-  conflicted:  number;     // server-side conflict gate refused
-  failed:      number;
-  /** Per-block detail for the agent to render. */
-  perBlock:    Array<{
-    blockId: string;
+export interface ReconcileWeekResult {
+  planId:    string;
+  /** Counts. The user-visible truth — these are the only numbers the
+   *  chat should report. Per Travis 2026-05-12: outcome is the
+   *  metric, not internal structure. */
+  created:   number;
+  deleted:   number;
+  kept:      number;
+  preserved: number;
+  failed:    number;
+  /** Per-event detail for the agent to render. */
+  events: Array<{
+    action:  'created' | 'deleted' | 'kept' | 'failed';
     title:   string;
-    outcome: 'written' | 'skipped' | 'conflicted' | 'failed';
+    startISO: string;
     eventId: string | null;
     reason?: string;
   }>;
 }
 
-export async function invokeApplyWeekPlan(
+/**
+ * Reconcile a WeekPlan target against the live calendar.
+ *
+ * Travis 2026-05-12: "the outcome is the purpose of the plan, it
+ * seems the plan is bad." This is the apply step that makes the plan
+ * a real engineering act:
+ *
+ *   1. Read every event in [weekStart, weekEnd] on Google Calendar.
+ *   2. Compute diff = reconcileWeek({existing, target: plan.blocks}).
+ *   3. DELETE each diff.toDelete via the marker-guarded delete_event
+ *      MCP tool (server-side re-verifies the marker — defense in
+ *      depth, NEVER touches user-owned events).
+ *   4. CREATE each diff.toCreate via the conflict-checked create_event
+ *      MCP tool.
+ *   5. Refresh the Mongo `calendar_events` mirror so the UI doesn't
+ *      lag behind Google by 15 minutes.
+ *   6. Flip the WeekPlan status to 'applied'.
+ *
+ * Returns per-event outcomes. The chat must report ONLY these
+ * counts; the calendar after this call EQUALS plan.blocks ∪
+ * user-owned events.
+ */
+export async function invokeReconcileWeek(
   tenantId: TenantId,
   planId: string,
-): Promise<ApplyWeekPlanResult> {
+): Promise<ReconcileWeekResult> {
   const db = await getTenantDb(tenantId);
   const planDoc = await db.collection('week_plans').findOne(
     { planId },
     { projection: { _id: 0 } },
   ) as unknown as CanonicalWeekPlan | null;
-  if (!planDoc) throw new Error(`apply_week_plan: planId ${planId} not found`);
+  if (!planDoc) throw new Error(`reconcile_week: planId ${planId} not found`);
 
-  const perBlock: ApplyWeekPlanResult['perBlock'] = [];
-  let written = 0, skipped = 0, conflicted = 0, failed = 0;
+  // 1. Refresh the access token before any Google call.
+  const tok = await ensureFreshTokenInMcpConfig(tenantId);
+  if (!tok.ok) throw new Error(`reconcile_week: ${tok.reason}`);
 
-  // Sort blocks by start so dependency-ordered blocks land in order
-  // (the planner already validated dep_order; this just keeps the log
-  // readable and the Google Calendar audit trail chronological).
-  const ordered = [...planDoc.blocks].sort(
-    (a, b) => new Date(a.startISO).getTime() - new Date(b.startISO).getTime(),
+  // 2. List every event in the target window. Use the MCP list_events
+  //    tool so the access token + auth shape match every other call.
+  const listRaw: any = await callToolForTenant(
+    tenantId,
+    GCAL_MCP_SERVER_NAME,
+    'list_events',
+    {
+      calendarId: 'primary',
+      timeMin:    planDoc.weekStartISO,
+      timeMax:    planDoc.weekEndISO,
+      limit:      250,
+    },
   );
+  const listJson = extractJsonFromMcpResult(listRaw);
+  const existing: ExistingCalendarEvent[] = listJson.map((e: any) => ({
+    eventId:     String(e.id),
+    title:       String(e.summary ?? ''),
+    description: e.description ?? null,
+    startISO:    e.start?.dateTime ?? e.start?.date ?? '',
+    endISO:      e.end?.dateTime   ?? e.end?.date   ?? '',
+  }));
 
-  for (const block of ordered) {
-    if (block.status === 'written' && block.eventId) {
-      skipped += 1;
-      perBlock.push({ blockId: block.blockId, title: block.title, outcome: 'skipped', eventId: block.eventId });
-      continue;
-    }
+  // 3. Compute the diff. Pure function.
+  const diff = reconcileWeek({ existing, target: planDoc.blocks });
+
+  const events: ReconcileWeekResult['events'] = [];
+  let created = 0, deleted = 0, kept = 0, failed = 0;
+
+  // 4. DELETE pass. Each delete goes through the marker-guarded
+  //    delete_event MCP tool — server-side re-verifies the marker so
+  //    a buggy diff can never touch user-owned events.
+  for (const ev of diff.toDelete) {
     try {
-      const created = await invokeCreateEvent(tenantId, {
-        summary:     block.title,
-        description: block.description,
-        start:       block.startISO,
-        end:         block.endISO,
-      });
-      written += 1;
-      perBlock.push({ blockId: block.blockId, title: block.title, outcome: 'written', eventId: created.id });
-      await db.collection('week_plans').updateOne(
-        { planId, 'blocks.blockId': block.blockId },
-        { $set: { 'blocks.$.status': 'written', 'blocks.$.eventId': created.id } },
+      const r: any = await callToolForTenant(
+        tenantId,
+        GCAL_MCP_SERVER_NAME,
+        'delete_event',
+        { calendarId: 'primary', eventId: ev.eventId },
       );
+      if (r?.isError) {
+        const reason = extractFirstJsonObjectFromMcpResult(r)?.reason ?? 'unknown';
+        failed += 1;
+        events.push({ action: 'failed', title: ev.title, startISO: ev.startISO, eventId: ev.eventId, reason: `delete failed: ${reason}` });
+      } else {
+        deleted += 1;
+        events.push({ action: 'deleted', title: ev.title, startISO: ev.startISO, eventId: ev.eventId });
+        // Mirror invalidation — drop the deleted row from Mongo so the
+        // UI doesn't show it for the next 15 minutes.
+        await db.collection('calendar_events').deleteOne({ eventId: ev.eventId });
+      }
     } catch (err: any) {
-      // The MCP layer wraps tool errors as { isError, content: [...] }
-      // and callToolForTenant doesn't throw — but invokeCreateEvent
-      // throws when it can't parse the result. Detect a conflict via
-      // the error message shape.
-      const msg = String(err?.message ?? err);
-      if (/reason["':\s]+conflict/i.test(msg) || /conflict/i.test(msg)) {
-        conflicted += 1;
-        perBlock.push({ blockId: block.blockId, title: block.title, outcome: 'conflicted', eventId: null, reason: msg });
+      failed += 1;
+      events.push({ action: 'failed', title: ev.title, startISO: ev.startISO, eventId: ev.eventId, reason: `delete threw: ${err?.message ?? err}` });
+    }
+  }
+
+  // 5. CREATE pass. Each create goes through the conflict-gated
+  //    create_event tool — should never trip the gate now because all
+  //    overlapping agent-owned events were deleted above, but the
+  //    gate stays in place as backstop for races + user-owned overlap.
+  for (const blk of diff.toCreate) {
+    try {
+      const result: any = await callToolForTenant(
+        tenantId,
+        GCAL_MCP_SERVER_NAME,
+        'create_event',
+        {
+          summary:     blk.title,
+          description: blk.description,
+          start:       blk.startISO,
+          end:         blk.endISO,
+        },
+      );
+      if (result?.isError) {
+        const parsed = extractFirstJsonObjectFromMcpResult(result);
+        failed += 1;
+        events.push({ action: 'failed', title: blk.title, startISO: blk.startISO, eventId: null, reason: `create refused: ${parsed?.reason ?? 'unknown'}` });
         await db.collection('week_plans').updateOne(
-          { planId, 'blocks.blockId': block.blockId },
+          { planId, 'blocks.blockId': blk.blockId },
           { $set: { 'blocks.$.status': 'conflicted' } },
         );
       } else {
-        failed += 1;
-        perBlock.push({ blockId: block.blockId, title: block.title, outcome: 'failed', eventId: null, reason: msg });
+        const parsed = extractFirstJsonObjectFromMcpResult(result);
+        const newId = String(parsed?.id ?? '');
+        created += 1;
+        events.push({ action: 'created', title: blk.title, startISO: blk.startISO, eventId: newId });
         await db.collection('week_plans').updateOne(
-          { planId, 'blocks.blockId': block.blockId },
-          { $set: { 'blocks.$.status': 'skipped' } },
+          { planId, 'blocks.blockId': blk.blockId },
+          { $set: { 'blocks.$.status': 'written', 'blocks.$.eventId': newId } },
         );
       }
+    } catch (err: any) {
+      failed += 1;
+      events.push({ action: 'failed', title: blk.title, startISO: blk.startISO, eventId: null, reason: `create threw: ${err?.message ?? err}` });
     }
   }
 
-  if (written > 0) {
+  // 6. KEEP pass — already matched; nothing to do server-side, but
+  //    record outcomes so the agent can show "kept 3 existing blocks".
+  for (const { existing: e, target: blk } of diff.toKeep) {
+    kept += 1;
+    events.push({ action: 'kept', title: blk.title, startISO: blk.startISO, eventId: e.eventId });
     await db.collection('week_plans').updateOne(
-      { planId },
-      { $set: { status: 'applied' } },
+      { planId, 'blocks.blockId': blk.blockId },
+      { $set: { 'blocks.$.status': 'written', 'blocks.$.eventId': e.eventId } },
     );
   }
 
-  console.log(`[gcal-agent] applied plan=${planId} written=${written} skipped=${skipped} conflicted=${conflicted} failed=${failed}`);
-  return { planId, written, skipped, conflicted, failed, perBlock };
+  // 7. Flip the plan status.
+  await db.collection('week_plans').updateOne(
+    { planId },
+    { $set: { status: 'applied' } },
+  );
+
+  // 8. Trigger a fresh gcal sync so the Mongo mirror catches any
+  //    Google-side state we didn't model locally. Fire-and-forget;
+  //    the UI gets the deletes immediately via the targeted
+  //    deleteOne calls above, and creates land via the next sync.
+  invokeRefresh(tenantId).catch((err) =>
+    console.warn(`[gcal-agent] post-reconcile refresh failed: ${err?.message ?? err}`),
+  );
+
+  console.log(`[gcal-agent] reconciled plan=${planId} created=${created} deleted=${deleted} kept=${kept} preserved=${diff.preserved.length} failed=${failed}`);
+  return {
+    planId,
+    created,
+    deleted,
+    kept,
+    preserved: diff.preserved.length,
+    failed,
+    events,
+  };
 }
+
+/** Legacy alias — keeps `invokeApplyWeekPlan` callable from any code
+ *  that hasn't been migrated yet. New code calls invokeReconcileWeek
+ *  directly. */
+export const invokeApplyWeekPlan = invokeReconcileWeek;
 
 // ===========================================================================
 // DISCONNECT
