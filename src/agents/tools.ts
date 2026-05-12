@@ -3,6 +3,9 @@ import { emailsCol, getTenantDb } from '../core/db/mongo.js';
 import { graphQuery } from '../core/db/graph.js';
 import { generateQueryEmbedding } from '../core/embeddings.js';
 import { liveInbox } from './live-email.js';
+import { invokeCreateEvent, GCAL_MCP_SERVER_NAME } from './google-calendar/graph.js';
+import { callToolForTenant } from '../core/agents/mcp.js';
+import type { TenantId } from '../core/types/branded.js';
 
 // ---------------------------------------------------------------------------
 // Tool definitions per integration
@@ -152,14 +155,100 @@ const FINANCE_TOOLS: Tool[] = [
 ];
 
 // ---------------------------------------------------------------------------
+// Calendar tools — Google Calendar (Outlook calendar would slot in here too
+// when an outlook-calendar agent ships). These are dashboard-agent tools
+// that proxy through the existing MCP google-calendar server (see
+// src/agents/google-calendar/graph.ts). Additive by default — destructive
+// mutations (delete) are deliberately NOT exposed; the system prompt must
+// require confirmation before any reschedule (`update_calendar_event`).
+// ---------------------------------------------------------------------------
+
+const CALENDAR_TOOLS: Tool[] = [
+  {
+    name: 'list_calendar_events',
+    description:
+      'List calendar events within a time window. Use this to see what is on the schedule before reasoning about ' +
+      'optimisation, conflicts, or prep needs. Returns events sorted by start time.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        time_min: { type: 'string', description: 'ISO 8601 lower bound (inclusive). Omit for now.' },
+        time_max: { type: 'string', description: 'ISO 8601 upper bound (exclusive). Omit for +7 days from now.' },
+        max_results: { type: 'number', description: 'Cap on number of events returned (default 50)' },
+        query: { type: 'string', description: 'Optional text filter — passed to Google Calendar q= parameter (free-text search across summary, description, location, attendees).' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'create_calendar_event',
+    description:
+      'Create a new event on the primary calendar. Use this when the user has explicitly asked you to ' +
+      'add an event OR when you have surfaced a recommendation from email/inbox context and the user has confirmed. ' +
+      'Always state the exact event you are about to create (title, start, end) BEFORE calling this tool, so the ' +
+      'user can correct you. One event per call.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        summary:     { type: 'string', description: 'Event title (shows on the calendar).' },
+        description: { type: 'string', description: 'Optional longer description / agenda / source reference.' },
+        location:    { type: 'string', description: 'Optional physical location or meeting URL.' },
+        start:       { type: 'string', description: 'ISO 8601 start time (with timezone offset).' },
+        end:         { type: 'string', description: 'ISO 8601 end time (with timezone offset).' },
+        time_zone:   { type: 'string', description: 'IANA timezone (e.g. America/New_York). Defaults to the calendar default.' },
+        attendees:   { type: 'array', description: 'Optional array of attendee email addresses (strings).' },
+      },
+      required: ['summary', 'start', 'end'],
+    },
+  },
+  {
+    name: 'update_calendar_event',
+    description:
+      'Move or edit an existing event. Use this for rescheduling, retitling, or changing attendees. ' +
+      'Confirm the change with the user FIRST — moving a meeting affects other people on the invite. ' +
+      'Only the fields supplied are updated; omit a field to leave it unchanged.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        event_id:    { type: 'string', description: 'Google Calendar event id (from list_calendar_events).' },
+        summary:     { type: 'string', description: 'New title (optional).' },
+        description: { type: 'string', description: 'New description (optional).' },
+        location:    { type: 'string', description: 'New location (optional).' },
+        start:       { type: 'string', description: 'New ISO 8601 start (optional).' },
+        end:         { type: 'string', description: 'New ISO 8601 end (optional).' },
+      },
+      required: ['event_id'],
+    },
+  },
+  {
+    name: 'find_free_slots',
+    description:
+      'Find free time windows in the calendar between time_min and time_max, of at least min_duration_minutes. ' +
+      'Use this to schedule new work without conflict. Returns sorted list of [start, end] open windows.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        time_min:             { type: 'string', description: 'ISO 8601 search window start (inclusive).' },
+        time_max:             { type: 'string', description: 'ISO 8601 search window end (exclusive).' },
+        min_duration_minutes: { type: 'number', description: 'Minimum slot length (default 30).' },
+        working_hours_start:  { type: 'number', description: '24h hour to start each day (default 9).' },
+        working_hours_end:    { type: 'number', description: '24h hour to end each day (default 18).' },
+      },
+      required: ['time_min', 'time_max'],
+    },
+  },
+];
+
+// ---------------------------------------------------------------------------
 // Tool registry — integration slug → tool array
 // ---------------------------------------------------------------------------
 
 const TOOLS_BY_INTEGRATION: Record<string, Tool[]> = {
-  gmail:   EMAIL_TOOLS,
-  outlook: EMAIL_TOOLS,
-  toast:   POS_TOOLS,
-  r365:    FINANCE_TOOLS,
+  gmail:           EMAIL_TOOLS,
+  outlook:         EMAIL_TOOLS,
+  google_calendar: CALENDAR_TOOLS,
+  toast:           POS_TOOLS,
+  r365:            FINANCE_TOOLS,
 };
 
 export function getToolsForIntegrations(integrationIds: string[]): Tool[] {
@@ -386,6 +475,98 @@ export async function executeTool(
         .find(filter, { projection: { _id: 0, accountId: 1, name: 1, code: 1, type: 1, currentBalance: 1 }, sort: { type: 1, name: 1 } })
         .toArray();
       return { count: accounts.length, accounts };
+    }
+
+    // ── Calendar tools (Google Calendar via MCP) ─────────────────────────────
+    //
+    // All four proxy through the existing google-calendar MCP server that the
+    // back-end gcal-agent already uses for sync. We're just surfacing the
+    // same tools to the dashboard Calendar agent so it can act, not just
+    // observe.
+
+    case 'list_calendar_events': {
+      const args: Record<string, unknown> = {};
+      if (input.time_min)    args.timeMin    = input.time_min;
+      if (input.time_max)    args.timeMax    = input.time_max;
+      if (input.max_results) args.maxResults = input.max_results;
+      if (input.query)       args.q          = input.query;
+      const raw = await callToolForTenant(tenantId as TenantId, GCAL_MCP_SERVER_NAME, 'list_events', args);
+      return raw;
+    }
+
+    case 'create_calendar_event': {
+      // Reuse the same wrapper the back-end sync graph uses — it refreshes
+      // the OAuth token and validates the response shape.
+      const created = await invokeCreateEvent(tenantId as TenantId, {
+        summary:     String(input.summary),
+        description: input.description ? String(input.description) : undefined,
+        location:    input.location    ? String(input.location)    : undefined,
+        start:       String(input.start),
+        end:         String(input.end),
+        timeZone:    input.time_zone ? String(input.time_zone) : undefined,
+        attendees:   Array.isArray(input.attendees) ? input.attendees.map(String) : undefined,
+      });
+      return created;
+    }
+
+    case 'update_calendar_event': {
+      const args: Record<string, unknown> = { eventId: String(input.event_id) };
+      if (input.summary)     args.summary     = input.summary;
+      if (input.description) args.description = input.description;
+      if (input.location)    args.location    = input.location;
+      if (input.start)       args.start       = input.start;
+      if (input.end)         args.end         = input.end;
+      const raw = await callToolForTenant(tenantId as TenantId, GCAL_MCP_SERVER_NAME, 'update_event', args);
+      return raw;
+    }
+
+    case 'find_free_slots': {
+      // Free-slot search: pull events in window, subtract them from working
+      // hours, return remaining ≥ min_duration windows. Done server-side
+      // because the agent should reason about WHICH slot to pick, not have
+      // to compute the slots itself.
+      const timeMin = new Date(String(input.time_min));
+      const timeMax = new Date(String(input.time_max));
+      const minDuration = Number(input.min_duration_minutes ?? 30);
+      const workStartHr = Number(input.working_hours_start ?? 9);
+      const workEndHr   = Number(input.working_hours_end ?? 18);
+      const raw: any = await callToolForTenant(tenantId as TenantId, GCAL_MCP_SERVER_NAME, 'list_events', {
+        timeMin: timeMin.toISOString(),
+        timeMax: timeMax.toISOString(),
+        maxResults: 250,
+      });
+      const events = Array.isArray(raw?.events) ? raw.events
+                   : Array.isArray(raw?.items)  ? raw.items
+                   : Array.isArray(raw)         ? raw : [];
+      // Collect [start, end] busy intervals.
+      const busy: Array<[Date, Date]> = events
+        .map((e: any): [Date, Date] => [
+          new Date(e.start?.dateTime ?? e.start?.date),
+          new Date(e.end?.dateTime ?? e.end?.date),
+        ])
+        .filter(([s, e]: [Date, Date]) => !isNaN(s.getTime()) && !isNaN(e.getTime()))
+        .sort((a: [Date, Date], b: [Date, Date]) => a[0].getTime() - b[0].getTime());
+      // Walk day-by-day, subtract busy from working window.
+      const free: Array<{ start: string; end: string; minutes: number }> = [];
+      for (let day = new Date(timeMin); day < timeMax; day.setUTCDate(day.getUTCDate() + 1)) {
+        const dayStart = new Date(day); dayStart.setHours(workStartHr, 0, 0, 0);
+        const dayEnd   = new Date(day); dayEnd.setHours(workEndHr, 0, 0, 0);
+        let cursor = dayStart < timeMin ? timeMin : dayStart;
+        const dayEndClamped = dayEnd > timeMax ? timeMax : dayEnd;
+        for (const [bs, be] of busy) {
+          if (be <= cursor || bs >= dayEndClamped) continue;
+          if (bs > cursor) {
+            const minutes = (bs.getTime() - cursor.getTime()) / 60_000;
+            if (minutes >= minDuration) free.push({ start: cursor.toISOString(), end: bs.toISOString(), minutes });
+          }
+          if (be > cursor) cursor = be;
+        }
+        if (cursor < dayEndClamped) {
+          const minutes = (dayEndClamped.getTime() - cursor.getTime()) / 60_000;
+          if (minutes >= minDuration) free.push({ start: cursor.toISOString(), end: dayEndClamped.toISOString(), minutes });
+        }
+      }
+      return { count: free.length, free_slots: free };
     }
 
     default:

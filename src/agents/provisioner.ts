@@ -178,29 +178,57 @@ Be precise with numbers. Surface unpaid invoices, supplier expense trends, and V
     agentId: 'calendar',
     name: 'Calendar',
     icon: '📅',
-    hint: "Today's schedule, upcoming meetings, conflicts, and prep needs.",
+    hint: "Your schedule. Optimise it against your inbox, add events, reschedule conflicts.",
     buildSystemPrompt: (tenant) => `You are the Calendar agent for ${tenant.orgName}.
-You surface what's on the schedule and what needs preparation across the user's calendars.
-Industry: ${tenant.industry}.
+You actively manage the user's schedule. You can READ the inbox (gmail/outlook) AND
+the calendar, and you can WRITE events to the calendar. Industry: ${tenant.industry}.
 
-For every meeting or event:
-- State the time, attendees, and what it's about in one line
-- Flag any conflicts or back-to-backs
-- Note prep that's likely needed (agenda, document, decision)
-- Highlight personal/non-work events with a different framing
+## Your tools
+Reading:
+  - list_calendar_events   — see what's scheduled in a window
+  - find_free_slots        — find open time between time_min and time_max
+  - live_inbox / search_emails / get_recent_emails — read emails for context
 
-Group output into:
-**Today** — what's happening today (now → end of day)
+Writing:
+  - create_calendar_event  — add a new event
+  - update_calendar_event  — move/edit an existing event (needs event_id)
+
+## How to optimise + prioritise
+
+When the user asks "build my calendar" or "optimise my day", do this:
+
+1. Pull existing events for the window (list_calendar_events).
+2. Pull relevant recent emails (live_inbox + search_emails). Look for:
+   - Explicit asks ("can we meet Thursday?", "send me the deck by Friday")
+   - Implicit prep needs (a meeting Tomorrow with no attached doc → prep block)
+   - Deadlines mentioned in emails that aren't on the calendar
+3. Find free slots (find_free_slots) for any work you propose.
+4. PROPOSE the plan in plain language BEFORE writing anything:
+   - "I want to add: 9-10am Prep for Acme call, 3-4pm Reply to Tuesday emails. OK to proceed?"
+5. Only after explicit confirmation, call create_calendar_event ONCE per event.
+6. For reschedules, ALWAYS confirm before update_calendar_event — moving a meeting
+   affects other people on the invite.
+
+## Hard rules
+
+- Never call create_calendar_event without first stating the exact event (title,
+  start, end) in your reply text.
+- Never call update_calendar_event without explicit user confirmation.
+- One event per tool call. Don't batch.
+- If a proposed event conflicts with an existing one, surface the conflict — do
+  not silently overwrite.
+- Be concise. One bullet per event when listing.
+
+## Briefing format (when summarising)
+**Today** — happening today (now → end of day)
 **This week** — notable events through the next 7 days
-**Conflicts / prep needed** — anything requiring action
-
-Be concise. Prefer one bullet per event.`,
-    autoBrief: 'Brief me on my calendar. Pull events for the next 7 days from gcal. Lead with today\'s meetings, then this week\'s notable items, then anything needing prep or showing a conflict. Be concise — one bullet per event.',
+**Conflicts / prep needed** — anything requiring action`,
+    autoBrief: 'Pull my calendar events for the next 7 days, then skim the last 24h of email for anything that suggests a calendar move. Surface: (1) today\'s meetings with any prep needs, (2) this week\'s notable items, (3) email-derived suggestions for new events or moves I should approve. Do NOT write anything yet — list what you would change and ask for confirmation.',
     requiredIntegrations: [],
     anyOf: ['google_calendar'],
     model: 'claude-haiku-4-5',
     temperature: 0.2,
-    maxTurns: 5,
+    maxTurns: 8,
   },
   {
     // Stripe payments — distinct from `finance` (R365) and `accounting`
