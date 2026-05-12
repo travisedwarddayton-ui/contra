@@ -286,6 +286,66 @@ export const ENTITIES: EntitySchema[] = [
     graphIndexes: ['status', 'ownedByMe'],
   },
 
+  // ── Email DAG β (cluster + project + relationship layer) ──────────────────
+  //
+  // Travis 2026-05-12 directive: phase β of the email DAG. Layered atop α's
+  // soft-node intent layer, this layer clusters :Thread nodes into :Topic
+  // nodes by centroid similarity (voyage-3-lite embeddings), promotes
+  // long-running heavyweight topics to :Project nodes, and tracks per-
+  // counterparty :Relationship intensity (active/cooling/dormant). The
+  // EmailClusterGraph (src/agents/email/cluster-graph.ts) is the writer;
+  // the Gmail MCP β query tools (query_projects, query_active_relationships,
+  // query_dormant_relationships, query_topic_summary) are the readers.
+  //
+  // Edge alphabet added in β:
+  //   (:Thread)-[:IN_TOPIC]->(:Topic)
+  //   (:Topic)-[:PROMOTED_TO]->(:Project)
+  //   (:Thread)-[:IN_PROJECT]->(:Project)
+  //   (:Contact)-[:HAS_RELATIONSHIP_WITH]->(:Relationship)
+
+  {
+    name: 'Topic',
+    mongoCollection: 'topics',
+    mongoKey: 'topicId',
+    graphLabel: 'Topic',
+    graphKey: 'topicId',
+    mongoIndexes: [
+      { fields: { lastActivityAt: -1 } },
+      { fields: { messageCount: -1 } },
+      { fields: { promoted: 1, lastActivityAt: -1 } }, // "promoted topics view"
+      { fields: { participantCount: -1, lastActivityAt: -1 } },
+    ],
+    vectorEmbedding: true,                            // centroid lives in graph
+    graphIndexes: ['promoted', 'lastActivityAt'],
+  },
+  {
+    name: 'Project',
+    mongoCollection: 'projects',
+    mongoKey: 'projectId',
+    graphLabel: 'Project',
+    graphKey: 'projectId',
+    mongoIndexes: [
+      { fields: { status: 1, lastActivityAt: -1 } },  // "active projects"
+      { fields: { topicId: 1 }, unique: true },       // a topic promotes to ≤1 project
+      { fields: { lastActivityAt: -1 } },
+    ],
+    graphIndexes: ['status', 'lastActivityAt'],
+  },
+  {
+    name: 'Relationship',
+    mongoCollection: 'relationships',
+    mongoKey: 'relationshipId',
+    graphLabel: 'Relationship',
+    graphKey: 'relationshipId',
+    mongoIndexes: [
+      { fields: { counterpartyAddress: 1 }, unique: true }, // one row per counterparty
+      { fields: { status: 1, lastActivityAt: -1 } }, // "active relationships"
+      { fields: { lastActivityAt: -1 } },
+      { fields: { totalCount: -1 } },                // top correspondents
+    ],
+    graphIndexes: ['status', 'counterpartyAddress'],
+  },
+
   // ── Messaging (WhatsApp Business Cloud API) ─────────────────────────────────
   //
   // Travis 2026-05-12 directive: "create a whatsApp integration... messages

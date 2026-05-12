@@ -49,6 +49,7 @@ import { listAccountsByTenant } from '../../core/email-accounts.js';
 import { getValidAccessToken } from '../../core/oauth-refresh.js';
 import { persistCanonicalEmails } from '../../core/canonical/persist-emails.js';
 import { runEmailDAGForThread } from '../email/dag-graph.js';
+import { runEmailClusterRefresh } from '../email/cluster-graph.js';
 import type { CanonicalEmail } from '../../core/canonical/email.js';
 export type { CanonicalEmail } from '../../core/canonical/email.js';
 
@@ -342,12 +343,34 @@ const refreshGraphBuilder = new StateGraph(RefreshState)
     }).catch(() => { /* swallow — already per-thread logged */ });
     return {};
   })
+  // Email DAG β — cluster pass: topics + projects + relationships.
+  // Fire-and-forget; the EmailClusterGraph is idempotent so it's safe
+  // to overlap with the next refresh tick. Gated so it only fires when
+  // this refresh actually persisted new emails — empty refreshes don't
+  // re-cluster (cheap but pointless). Travis 2026-05-12 phase β.
+  .addNode('cluster_refresh', async (state) => {
+    if (state.canonical.length === 0) return {};
+    const myAddresses = Array.from(new Set(state.canonical.map(e => e.fromAddress?.toLowerCase()).filter((a): a is string => !!a)));
+    runEmailClusterRefresh({ tenantId: state.tenantId, myAddresses, windowDays: 90 })
+      .then((r) => {
+        if (r.outcome !== 'clustered') {
+          console.warn(`[email-cluster] tenant=${state.tenantId} outcome=${r.outcome} reason=${r.reason ?? ''}`);
+          return;
+        }
+        console.log(`[email-cluster] tenant=${state.tenantId} threads=${r.threadsScanned} topics=${r.topicsWritten} projects=${r.projectsPromoted} relationships=${r.relationshipsWritten} statusFlips=${r.statusFlips}`);
+      })
+      .catch((err: any) => {
+        console.warn(`[email-cluster] tenant=${state.tenantId} failed: ${err?.message ?? err}`);
+      });
+    return {};
+  })
   .addEdge(START, 'refresh-token')
   .addConditionalEdges('refresh-token', (s) => (s.needsReauth ? END : 'search'))
   .addConditionalEdges('search', (s) => (s.needsReauth ? END : 'canonicalize'))
   .addEdge('canonicalize', 'persist')
   .addEdge('persist', 'extract_intent')
-  .addEdge('extract_intent', END);
+  .addEdge('extract_intent', 'cluster_refresh')
+  .addEdge('cluster_refresh', END);
 
 export async function invokeRefresh(tenantId: TenantId): Promise<{ count: number; needsReauth: boolean }> {
   const compiled = await compileFor(tenantId, refreshGraphBuilder);

@@ -420,6 +420,134 @@ server.registerTool(
 );
 
 // ---------------------------------------------------------------------------
+// Email DAG β — projects + relationships query tools
+// ---------------------------------------------------------------------------
+//
+// Travis 2026-05-12 phase β. Surfaces the cluster + relationship layer
+// written by EmailClusterGraph as four read tools the LLM agents and
+// UI can pull from. Reads from the same per-tenant Mongo client as the
+// α tools (`intentDb()` above) — projects, topics, relationships
+// collections.
+//
+//   query_projects                — long-running promoted topics
+//   query_active_relationships    — strong correspondents (interaction <14d)
+//   query_dormant_relationships   — relationships gone >60d cold; "you
+//                                    should reach out" signal for Insights
+//   query_topic_summary           — drill-down on one topic / project
+
+server.registerTool(
+  'query_projects',
+  {
+    title: 'Promoted email projects (long-running topics)',
+    description:
+      'List projects — topics that have crossed the promotion threshold (≥7 messages, ≥3 participants, ≥14 days lifespan). Use this for the project sidebar / weekly review. Each row carries threadCount + messageCount + participantCount + lastActivityAt + status (active|paused|completed).',
+    inputSchema: {
+      status: z.enum(['active', 'paused', 'completed', 'all']).optional().describe('Default "active".'),
+      limit:  z.number().int().min(1).max(100).optional(),
+    },
+  },
+  async ({ status, limit }) => {
+    const db = await intentDb();
+    const filter: Record<string, unknown> = {};
+    if (status && status !== 'all') filter.status = status;
+    else if (!status)               filter.status = 'active';
+    const rows = await db.collection('projects')
+      .find(filter, { projection: { _id: 0, projectId: 1, topicId: 1, name: 1, status: 1, threadCount: 1, messageCount: 1, participantCount: 1, firstSeenAt: 1, lastActivityAt: 1, promotedAt: 1 } })
+      .sort({ lastActivityAt: -1 })
+      .limit(Math.min(limit ?? 25, 100))
+      .toArray();
+    return { content: [{ type: 'text', text: JSON.stringify(rows) }] };
+  },
+);
+
+server.registerTool(
+  'query_active_relationships',
+  {
+    title: 'Active correspondents (interaction within 14 days)',
+    description:
+      'Top contacts you have been emailing back-and-forth recently. Ranked by total interaction count. Use to answer "who am I working with right now?" or to ground OCEAN engagement signals on the current relationship graph.',
+    inputSchema: {
+      domain: z.string().optional().describe('Limit to one company\'s domain (e.g., "stripe.com").'),
+      limit:  z.number().int().min(1).max(100).optional(),
+    },
+  },
+  async ({ domain, limit }) => {
+    const db = await intentDb();
+    const filter: Record<string, unknown> = { status: 'active' };
+    if (domain) filter.counterpartyDomain = domain.toLowerCase();
+    const rows = await db.collection('relationships')
+      .find(filter, { projection: { _id: 0, relationshipId: 1, counterpartyAddress: 1, counterpartyName: 1, counterpartyDomain: 1, sentCount: 1, receivedCount: 1, totalCount: 1, lastInboundAt: 1, lastOutboundAt: 1, lastActivityAt: 1, daysSinceLastActivity: 1, status: 1 } })
+      .sort({ totalCount: -1, lastActivityAt: -1 })
+      .limit(Math.min(limit ?? 25, 100))
+      .toArray();
+    return { content: [{ type: 'text', text: JSON.stringify(rows) }] };
+  },
+);
+
+server.registerTool(
+  'query_dormant_relationships',
+  {
+    title: 'Dormant correspondents (>60d since last interaction)',
+    description:
+      'Contacts you previously had real interaction with but have not exchanged email with in >60 days. Ordered by total historical interaction desc so the most important sleeping relationships surface first. Feed this into Insights / OCEAN to suggest "schedule a touchpoint with X" prompts.',
+    inputSchema: {
+      min_total_count: z.number().int().min(1).max(1000).optional().describe('Only relationships with at least this many total emails. Default 5 — filters out one-off senders.'),
+      include_cooling: z.boolean().optional().describe('When true also returns "cooling" (14-60d) relationships. Default false.'),
+      limit:           z.number().int().min(1).max(100).optional(),
+    },
+  },
+  async ({ min_total_count, include_cooling, limit }) => {
+    const db = await intentDb();
+    const statuses = include_cooling ? ['cooling', 'dormant'] : ['dormant'];
+    const rows = await db.collection('relationships')
+      .find(
+        { status: { $in: statuses }, totalCount: { $gte: min_total_count ?? 5 } },
+        { projection: { _id: 0, relationshipId: 1, counterpartyAddress: 1, counterpartyName: 1, counterpartyDomain: 1, sentCount: 1, receivedCount: 1, totalCount: 1, lastActivityAt: 1, daysSinceLastActivity: 1, status: 1 } },
+      )
+      .sort({ totalCount: -1, daysSinceLastActivity: -1 })
+      .limit(Math.min(limit ?? 25, 100))
+      .toArray();
+    return { content: [{ type: 'text', text: JSON.stringify(rows) }] };
+  },
+);
+
+server.registerTool(
+  'query_topic_summary',
+  {
+    title: 'Drill into one topic or project',
+    description:
+      'Given a topicId OR projectId, returns the topic/project header + the threads inside it (subject, last activity, participant count). Use when the user clicks a project card and needs the contents.',
+    inputSchema: {
+      topicId:   z.string().optional(),
+      projectId: z.string().optional(),
+      limit:     z.number().int().min(1).max(200).optional(),
+    },
+  },
+  async ({ topicId, projectId, limit }) => {
+    const db = await intentDb();
+    let resolvedTopicId = topicId;
+    let project: any = null;
+    if (projectId && !topicId) {
+      project = await db.collection('projects').findOne({ projectId }, { projection: { _id: 0 } });
+      resolvedTopicId = project?.topicId;
+    }
+    if (!resolvedTopicId) {
+      return { content: [{ type: 'text', text: JSON.stringify({ error: 'topicId or projectId required' }) }] };
+    }
+    const topic = await db.collection('topics').findOne({ topicId: resolvedTopicId }, { projection: { _id: 0 } });
+    if (!project && resolvedTopicId) {
+      project = await db.collection('projects').findOne({ topicId: resolvedTopicId }, { projection: { _id: 0 } });
+    }
+    const threads = await db.collection('threads')
+      .find({ topicId: resolvedTopicId }, { projection: { _id: 0, threadId: 1, subject: 1, messageCount: 1, participants: 1, firstSeenAt: 1, lastActivityAt: 1 } })
+      .sort({ lastActivityAt: -1 })
+      .limit(Math.min(limit ?? 50, 200))
+      .toArray();
+    return { content: [{ type: 'text', text: JSON.stringify({ topic, project, threads }) }] };
+  },
+);
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
