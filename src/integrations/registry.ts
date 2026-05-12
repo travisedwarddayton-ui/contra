@@ -192,15 +192,22 @@ export const INTEGRATION_CATALOG: IntegrationMeta[] = [
     id: 'whatsapp_business',
     name: 'WhatsApp Business',
     icon: '💬',
-    description: 'Spanish restaurants take orders here. Messages + templates.',
+    description: 'Messages + templates from WhatsApp Business Cloud API. Logged to the whatsapp_messages table for chat + RAG.',
     authType: 'partner',
     category: 'comms',
-    comingSoon: true,
+    // Scaffold lives in src/agents/whatsapp/* + src/mcp-servers/whatsapp/*.
+    // Data ingestion path lights up once a WhatsApp Business Account
+    // (WABA) is provisioned and the webhook URL configured against this
+    // tenant — handled out-of-band per Meta's partner-approval flow.
+    // We ship the table + MCP read tools NOW so the rest of the platform
+    // (Insights, Calendar, Master) can pull WhatsApp data the moment a
+    // single test message is written. Travis 2026-05-12 directive.
+    comingSoon: false,
     onboardingComplexity: 'partner-approval',
     countryHint: 'ES',
     tags: ['whatsapp', 'messaging', 'orders', 'spain', 'meta', 'cloud api'],
     docsUrl: 'https://developers.facebook.com/docs/whatsapp/cloud-api/',
-    guidance: 'WhatsApp Business Cloud API requires (1) a WhatsApp Business Account (WABA), (2) a verified phone number not used on any personal WhatsApp, (3) a Meta Business verification, (4) message templates pre-approved by Meta for outbound use. Inbound/reply messages are unrestricted once set up. Typical setup: 3–10 days.',
+    guidance: 'WhatsApp Business Cloud API requires (1) a WhatsApp Business Account (WABA), (2) a verified phone number not used on any personal WhatsApp, (3) a Meta Business verification, (4) message templates pre-approved by Meta for outbound use. Inbound/reply messages are unrestricted once set up. Typical setup: 3–10 days. Once the webhook URL is configured against this tenant, messages stream into the per-tenant `whatsapp_messages` table.',
   },
 
   // ─── Delivery (Spain-first + global) ──────────────────────────────────────

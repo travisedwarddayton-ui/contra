@@ -221,6 +221,31 @@ export const ENTITIES: EntitySchema[] = [
     ],
   },
 
+  // ── Messaging (WhatsApp Business Cloud API) ─────────────────────────────────
+  //
+  // Travis 2026-05-12 directive: "create a whatsApp integration... messages
+  // get logged into a whatsapp table in the user database." Per-tenant
+  // `whatsapp_messages` collection mirrors the Email entity shape — one row
+  // per message, indexed by chat partner + timestamp, with vector embedding
+  // for semantic recall via voyage-3-lite (comms category, not finance).
+
+  {
+    name: 'WhatsAppMessage',
+    mongoCollection: 'whatsapp_messages',
+    mongoKey: 'messageId',          // WhatsApp wamid (or local UUID for outbound stubs)
+    graphLabel: 'WhatsAppMessage',
+    graphKey: 'messageId',
+    mongoIndexes: [
+      { fields: { chatId: 1, sentAt: -1 } },        // thread view
+      { fields: { sentAt: -1 } },                   // recent inbox
+      { fields: { fromPhone: 1, sentAt: -1 } },     // per-contact history
+      { fields: { direction: 1, sentAt: -1 } },     // inbound vs outbound
+      { fields: { status: 1 } },                    // sent/delivered/read/failed
+    ],
+    vectorEmbedding: true,
+    graphIndexes: ['chatId', 'sentAt'],
+  },
+
   // ── CRM (Salesforce, HubSpot) ────────────────────────────────────────────────
 
   {
