@@ -234,8 +234,54 @@ app.get('/auth/google/callback', async (req, res) => {
       return res.redirect('/dashboard.html');
     }
 
-    // add-inbox / reconnect — user is already signed in, return to the
-    // dashboard with a toast hint so the UI can refresh the integrations view.
+    // add-google-service: OAuth scope upgrade just succeeded for
+    // google_calendar / google_drive / etc. The token now has the new
+    // scopes, but the MCP server still isn't registered with mcporter
+    // — only the agent's invokeConnect path does that. Without this,
+    // every tool call returns "Calendar MCP not registered" even
+    // though the OAuth flow looked successful. Travis 2026-05-12:
+    // "says its connected, but keeps prompting to login".
+    if (result.mode === 'add-google-service') {
+      const branded = tenantIdFromSession(req);
+      try {
+        if (result.integrationId === 'google_calendar') {
+          const r = await gcalAgent.invokeConnect(branded);
+          if (r.status === 'connected') {
+            registerTenantWorkers(branded);
+            await scheduleRecurring(
+              branded, QUEUE_REFRESH,
+              { tenantId: branded, agentId: gcalAgent.GCAL_AGENT_ID, workflow: 'refresh', integrationId: 'google_calendar' },
+              { every: 15 * 60 * 1000 },
+              `tenant:${branded}:google_calendar:refresh`,
+            );
+            await enqueueJob(branded, QUEUE_REFRESH, {
+              tenantId: branded, agentId: gcalAgent.GCAL_AGENT_ID, workflow: 'refresh', integrationId: 'google_calendar',
+            });
+          }
+        } else if (result.integrationId === 'google_drive') {
+          const r = await gdriveAgent.invokeConnect(branded);
+          if (r.status === 'connected') {
+            registerTenantWorkers(branded);
+            await scheduleRecurring(
+              branded, QUEUE_REFRESH,
+              { tenantId: branded, agentId: gdriveAgent.GDRIVE_AGENT_ID, workflow: 'refresh', integrationId: 'google_drive' },
+              { every: 15 * 60 * 1000 },
+              `tenant:${branded}:google_drive:refresh`,
+            );
+            await enqueueJob(branded, QUEUE_REFRESH, {
+              tenantId: branded, agentId: gdriveAgent.GDRIVE_AGENT_ID, workflow: 'refresh', integrationId: 'google_drive',
+            });
+          }
+        }
+      } catch (err: any) {
+        console.error(`[auth/google/callback] add-google-service invokeConnect failed for ${result.integrationId}: ${err?.message ?? err}`);
+        // Continue to the dashboard anyway — the integration row is
+        // marked connected, the user will see what went wrong on the
+        // next chat attempt.
+      }
+    }
+
+    // add-inbox / reconnect / add-google-service — user is already signed in.
     const addr = encodeURIComponent(result.address);
     return res.redirect(`/dashboard.html?accounts=${result.mode}&address=${addr}`);
   } catch (err: any) {

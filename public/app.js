@@ -259,6 +259,21 @@ async function loadCalendarWeek() {
     // returned "Invalid Credentials" until the user re-granted.
     const isNotRegistered = err.status === 409 && err.body?.error === 'calendar_not_registered';
     const isNotAuthorized = err.status === 403 && err.body?.error === 'calendar_not_authorized';
+    const isApiDisabled   = err.status === 503 && err.body?.error === 'calendar_api_disabled';
+    if (isApiDisabled) {
+      // GCP-side config problem — the user has to enable the Calendar
+      // API on their Google Cloud project. Not a reconnect button —
+      // a direct link to the console URL Google provided.
+      grid.innerHTML = `
+        <div class="calview-empty">
+          <div style="font-size:36px;margin-bottom:8px">⚙️</div>
+          <div style="font-weight:600;margin-bottom:6px">Enable Google Calendar API</div>
+          <div style="font-size:13px;color:#666;max-width:420px;line-height:1.5;margin-bottom:14px">${esc(err.body.message)}</div>
+          <a class="btn btn-primary btn-sm" href="${esc(err.body.consoleUrl)}" target="_blank" rel="noopener">Open GCP Console</a>
+          <div style="font-size:12px;color:#888;margin-top:12px;max-width:420px;line-height:1.4">After clicking <b>Enable</b> on Google's console, come back and refresh — propagation usually takes ~30 seconds.</div>
+        </div>`;
+      return;
+    }
     if (isNotRegistered || isNotAuthorized) {
       const title   = isNotAuthorized ? 'Google Calendar permission needed' : 'Calendar not connected';
       grid.innerHTML = `

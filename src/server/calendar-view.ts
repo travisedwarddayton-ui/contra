@@ -236,6 +236,24 @@ export function attachCalendarViewRoutes(app: Express): void {
           reconnectPath: '/api/integrations/google_calendar/auth',
         });
       }
+      // Google Calendar API not enabled in the GCP project. Distinct
+      // from a scope problem — this is a project-config issue the
+      // operator has to fix in the Google Cloud Console. Capture the
+      // project number out of Google's message so the UI can show a
+      // direct link.
+      const apiDisabledMatch = msg.match(/Calendar API has not been used in project (\d+)|API\s+calendar-json\.googleapis\.com.*disabled/i);
+      if (apiDisabledMatch || /has not been used in project|apiNotEnabled/i.test(msg)) {
+        const project = apiDisabledMatch?.[1];
+        const consoleUrl = project
+          ? `https://console.developers.google.com/apis/api/calendar-json.googleapis.com/overview?project=${project}`
+          : 'https://console.developers.google.com/apis/api/calendar-json.googleapis.com';
+        return res.status(503).json({
+          error:   'calendar_api_disabled',
+          message: 'The Google Calendar API is not enabled in your Google Cloud project. Enable it once in the GCP Console, then refresh.',
+          consoleUrl,
+          project: project ?? null,
+        });
+      }
       return res.status(500).json({ error: err?.message ?? 'Failed to fetch events' });
     }
   });

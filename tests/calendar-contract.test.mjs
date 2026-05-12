@@ -66,6 +66,25 @@ describe('C-AUTH — Missing Google Calendar scope is surfaced as a one-click re
       'reconnectPath must hit /auth (returns OAuth URL), NOT /connect');
   });
 
+  it('OAuth callback registers the MCP server for add-google-service mode', async () => {
+    // Travis 2026-05-12: OAuth scope upgrade succeeded (calendar
+    // scopes granted) but every tool call still returned "MCP not
+    // registered" because the callback's syncIntegrationBackground
+    // path is a no-op for agent-owned integrations. Fix: invokeConnect
+    // for the matching agent so mcporter_configs gets the entry.
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync('/Users/travisdayton/code/contra/src/server.ts', 'utf8');
+    // Locate the google callback handler and check it calls
+    // gcalAgent.invokeConnect when result.integrationId === 'google_calendar'.
+    const cb = src.slice(src.indexOf("auth/google/callback"), src.indexOf("auth/google/callback") + 4000);
+    assert.match(cb, /result\.mode\s*===\s*['"]add-google-service['"]/,
+      'callback must branch on add-google-service mode');
+    assert.match(cb, /gcalAgent\.invokeConnect/,
+      'callback must call gcalAgent.invokeConnect to register the MCP server');
+    assert.match(cb, /gdriveAgent\.invokeConnect/,
+      'callback must do the same for google_drive (parity)');
+  });
+
   it('/api/integrations/:id/auth routes Google service integrations through OAuth even when authType=agent', async () => {
     // Google services (google_calendar, google_drive) carry authType:'agent'
     // in the catalog because their RUNTIME connection is handled by an
