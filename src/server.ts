@@ -366,17 +366,25 @@ app.get('/api/integrations/:id/auth', requireAuthApi, async (req, res) => {
     const meta = INTEGRATION_CATALOG.find(i => i.id === id);
     if (!meta) return res.status(404).json({ error: `Unknown integration: ${id}` });
 
-    if (meta.authType !== 'oauth2') {
-      return res.status(400).json({ error: `Integration ${id} does not use OAuth` });
-    }
-
+    // Google service integrations (google_calendar, google_drive) are
+    // declared as authType:'agent' because the runtime connection is
+    // handled by an in-process agent + MCP server. But the SCOPE-UPGRADE
+    // path STILL needs OAuth — it's how the user grants Calendar /
+    // Drive permission on top of an existing Gmail-only token. So we
+    // route them through getGoogleServiceAuthUrl regardless of the
+    // catalog's authType. Travis 2026-05-12: Reconnect button on the
+    // calendar grid was 400-ing here because of the strict oauth2
+    // guard.
     let authUrl: string;
     if (id === 'gmail') {
       authUrl = getGoogleAuthUrl();
     } else if (id === 'outlook') {
+      if (meta.authType !== 'oauth2') return res.status(400).json({ error: `Integration ${id} does not use OAuth` });
       authUrl = getMicrosoftAuthUrl();
     } else if (isGoogleServiceIntegration(id)) {
       authUrl = await getGoogleServiceAuthUrl(req.session, id);
+    } else if (meta.authType !== 'oauth2') {
+      return res.status(400).json({ error: `Integration ${id} does not use OAuth` });
     } else {
       return res.status(501).json({ error: `OAuth flow not yet implemented for: ${id}` });
     }

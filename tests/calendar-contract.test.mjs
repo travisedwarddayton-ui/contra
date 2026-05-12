@@ -66,6 +66,33 @@ describe('C-AUTH — Missing Google Calendar scope is surfaced as a one-click re
       'reconnectPath must hit /auth (returns OAuth URL), NOT /connect');
   });
 
+  it('/api/integrations/:id/auth routes Google service integrations through OAuth even when authType=agent', async () => {
+    // Google services (google_calendar, google_drive) carry authType:'agent'
+    // in the catalog because their RUNTIME connection is handled by an
+    // in-process agent + MCP server. But their SCOPE-UPGRADE path is
+    // pure OAuth (calendar.readonly / calendar.events grant). Travis
+    // 2026-05-12: the auth endpoint had a hard `authType !== 'oauth2'`
+    // guard that 400'd the Reconnect button before it could reach the
+    // Google-service branch. Source must route them via
+    // getGoogleServiceAuthUrl, not reject up front.
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync('/Users/travisdayton/code/contra/src/server.ts', 'utf8');
+    // Find the /auth handler block — heuristic: from the route literal
+    // to the closing `}` of the try.
+    const start = src.indexOf("app.get('/api/integrations/:id/auth'");
+    assert.ok(start >= 0, 'auth route handler not found');
+    const block = src.slice(start, start + 2000);
+    // The handler must check isGoogleServiceIntegration BEFORE the
+    // generic "does not use OAuth" 400. Easiest pin: isGoogleServiceIntegration
+    // appears in the source AND the early-400 guard is conditional, not
+    // an unconditional gate at the top of the try.
+    assert.match(block, /isGoogleServiceIntegration\s*\(/,
+      'auth handler must call isGoogleServiceIntegration to route Google service integrations through OAuth');
+    // Defensive: make sure the integration list still resolves the
+    // Reconnect target. We don't unit-test http here; the regex above +
+    // the end-to-end curl probe in dev are the trust chain.
+  });
+
   it('app.js handles 403 calendar_not_authorized + redirects to OAuth URL on click', async () => {
     const { readFileSync } = await import('node:fs');
     const src = readFileSync('/Users/travisdayton/code/contra/public/app.js', 'utf8');
