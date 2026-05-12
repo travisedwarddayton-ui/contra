@@ -48,6 +48,7 @@ import {
 import { listAccountsByTenant } from '../../core/email-accounts.js';
 import { getValidAccessToken } from '../../core/oauth-refresh.js';
 import { persistCanonicalEmails } from '../../core/canonical/persist-emails.js';
+import { runEmailDAGForThread } from '../email/dag-graph.js';
 import type { CanonicalEmail } from '../../core/canonical/email.js';
 export type { CanonicalEmail } from '../../core/canonical/email.js';
 
@@ -103,6 +104,12 @@ async function ensureFreshTokenInMcpConfig(tenantId: TenantId): Promise<{ ok: tr
     transport: 'stdio',
     env: {
       GMAIL_ACCESS_TOKEN: token,
+      // Email DAG α — the Gmail MCP exposes query_open_commitments /
+      // query_open_questions / query_action_items / query_owe_list
+      // which read the per-tenant FalkorDB graph + Mongo collections
+      // written by the EmailDAGGraph. Travis 2026-05-12 directive.
+      MONGO_URI: process.env.MONGO_URI ?? 'mongodb://mongo:27017/contra',
+      TENANT_ID: tenantId,
     },
   };
   await writeTenantMcporterConfig(tenantId, cfg);
@@ -298,11 +305,49 @@ const refreshGraphBuilder = new StateGraph(RefreshState)
     console.log(`[gmail-agent] persisted: ${r.emailsWritten} emails, ${r.partiesUpserted} parties, ${r.edgesWritten} FROM edges`);
     return {};
   })
+  // Email DAG α — kick the intent extractor for each thread that
+  // received new messages in this refresh. Fire-and-forget per thread
+  // so a slow Claude call doesn't block the next refresh tick. Each
+  // EmailDAGGraph run is idempotent (deriveCommitmentId, etc.), so
+  // overlapping invocations land on the same node IDs.
+  // Travis 2026-05-12 directive.
+  .addNode('extract_intent', async (state) => {
+    if (state.canonical.length === 0) return {};
+    const threadIds = Array.from(new Set(state.canonical.map(e => e.threadId).filter((t): t is string => !!t)));
+    if (threadIds.length === 0) return {};
+    const myAddresses = Array.from(new Set(state.canonical.map(e => e.fromAddress?.toLowerCase()).filter((a): a is string => !!a)));
+    // Don't block — fire each thread's extraction in parallel, log
+    // aggregate outcome. The DAG persist is idempotent and per-thread,
+    // so partial failures don't compound.
+    Promise.all(threadIds.map(async (threadId) => {
+      try {
+        const r = await runEmailDAGForThread({ tenantId: state.tenantId, threadId, myAddresses });
+        return r;
+      } catch (err: any) {
+        console.warn(`[email-dag] thread=${threadId} extract failed: ${err?.message ?? err}`);
+        return null;
+      }
+    })).then((rs) => {
+      const ok = rs.filter((r): r is NonNullable<typeof r> => !!r && r.outcome === 'extracted');
+      const totals = ok.reduce(
+        (acc, r) => ({
+          commitments: acc.commitments + r.commitmentsWritten,
+          questions:   acc.questions   + r.questionsWritten,
+          actions:     acc.actions     + r.actionsWritten,
+          closures:    acc.closures    + r.closuresApplied,
+        }),
+        { commitments: 0, questions: 0, actions: 0, closures: 0 },
+      );
+      console.log(`[email-dag] tenant=${state.tenantId} threads=${threadIds.length} extracted=${ok.length} commitments=${totals.commitments} questions=${totals.questions} actions=${totals.actions} closures=${totals.closures}`);
+    }).catch(() => { /* swallow — already per-thread logged */ });
+    return {};
+  })
   .addEdge(START, 'refresh-token')
   .addConditionalEdges('refresh-token', (s) => (s.needsReauth ? END : 'search'))
   .addConditionalEdges('search', (s) => (s.needsReauth ? END : 'canonicalize'))
   .addEdge('canonicalize', 'persist')
-  .addEdge('persist', END);
+  .addEdge('persist', 'extract_intent')
+  .addEdge('extract_intent', END);
 
 export async function invokeRefresh(tenantId: TenantId): Promise<{ count: number; needsReauth: boolean }> {
   const compiled = await compileFor(tenantId, refreshGraphBuilder);

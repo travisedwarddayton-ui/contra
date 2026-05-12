@@ -221,6 +221,71 @@ export const ENTITIES: EntitySchema[] = [
     ],
   },
 
+  // ── Email DAG α (intent layer over :Email) ─────────────────────────────────
+  //
+  // Travis 2026-05-12 directive: "plan the world class DAG for email".
+  // Soft-node intent layer extracted from email by Claude into FalkorDB:
+  // commitments (promises made/received), questions (asked but
+  // unanswered), action items (spawned tasks). Each node carries
+  // provenance back to the source :Email via edges in the graph.
+  //
+  // Mongo persistence here is for durability + replay; the agent's
+  // primary query surface is the FalkorDB graph (one Cypher walk
+  // answers "who's waiting on me?" without 50 Mongo round-trips).
+
+  {
+    name: 'Thread',
+    mongoCollection: 'threads',
+    mongoKey: 'threadId',
+    graphLabel: 'Thread',
+    graphKey: 'threadId',
+    mongoIndexes: [
+      { fields: { lastActivityAt: -1 } },
+      { fields: { topicId: 1 } },
+    ],
+    graphIndexes: ['lastActivityAt'],
+  },
+  {
+    name: 'Commitment',
+    mongoCollection: 'commitments',
+    mongoKey: 'commitmentId',
+    graphLabel: 'Commitment',
+    graphKey: 'commitmentId',
+    mongoIndexes: [
+      { fields: { status: 1, dueAt: 1 } },           // "open commitments due this week"
+      { fields: { direction: 1, status: 1 } },       // outbound/inbound × open/met/missed
+      { fields: { counterpartyAddress: 1, dueAt: 1 } },
+      { fields: { sourceMessageId: 1 } },
+    ],
+    graphIndexes: ['status', 'direction'],
+  },
+  {
+    name: 'Question',
+    mongoCollection: 'questions',
+    mongoKey: 'questionId',
+    graphLabel: 'Question',
+    graphKey: 'questionId',
+    mongoIndexes: [
+      { fields: { status: 1, askedAt: -1 } },
+      { fields: { askedByAddress: 1, status: 1 } },
+      { fields: { sourceMessageId: 1 } },
+    ],
+    graphIndexes: ['status'],
+  },
+  {
+    name: 'ActionItem',
+    mongoCollection: 'action_items',
+    mongoKey: 'actionId',
+    graphLabel: 'ActionItem',
+    graphKey: 'actionId',
+    mongoIndexes: [
+      { fields: { status: 1, dueAt: 1 } },
+      { fields: { ownedByMe: 1, status: 1 } },
+      { fields: { sourceMessageId: 1 } },
+    ],
+    graphIndexes: ['status', 'ownedByMe'],
+  },
+
   // ── Messaging (WhatsApp Business Cloud API) ─────────────────────────────────
   //
   // Travis 2026-05-12 directive: "create a whatsApp integration... messages

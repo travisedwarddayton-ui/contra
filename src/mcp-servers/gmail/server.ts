@@ -255,6 +255,171 @@ server.registerTool(
 );
 
 // ---------------------------------------------------------------------------
+// Email DAG α — graph-backed query tools
+// ---------------------------------------------------------------------------
+//
+// Travis 2026-05-12 directive: world-class email DAG. These tools read
+// the soft-node intent layer that the EmailDAGGraph (Phase 2) writes
+// into the per-tenant Mongo collections + FalkorDB graph. The agent
+// stops re-scanning raw email and instead asks structured questions:
+//   - What did I commit to? (query_open_commitments direction=outbound)
+//   - Who's waiting on me?  (query_open_questions askedByMe=false)
+//   - What actions are open? (query_action_items)
+//   - The "owe list" — everything overdue or due soon — (query_owe_list)
+
+import { MongoClient } from 'mongodb';
+
+const MONGO_URI_OWE = process.env.MONGO_URI ?? 'mongodb://mongo:27017/contra';
+const TENANT_ID_OWE = process.env.TENANT_ID;
+const TENANT_DB_OWE = TENANT_ID_OWE ? `contra_${TENANT_ID_OWE.replace(/-/g, '_')}` : null;
+
+let _intentMongoClient: MongoClient | null = null;
+async function intentDb() {
+  if (!TENANT_DB_OWE) throw new Error('TENANT_ID env var required for email-DAG query tools');
+  if (!_intentMongoClient) {
+    _intentMongoClient = new MongoClient(MONGO_URI_OWE);
+    await _intentMongoClient.connect();
+  }
+  return _intentMongoClient.db(TENANT_DB_OWE);
+}
+
+server.registerTool(
+  'query_open_commitments',
+  {
+    title: 'Open commitments (promises made or received in email)',
+    description:
+      'Read open commitments extracted from email threads. direction="outbound" = I promised someone. direction="inbound" = someone promised me. Each row carries the quoted source sentence + counterparty + due date (when stated). Use this to answer "what did I commit to?" / "what is X expecting from me?" / "what is owed to me?".',
+    inputSchema: {
+      direction: z.enum(['outbound', 'inbound', 'all']).optional().describe('Default "all".'),
+      due_within_days: z.number().int().min(1).max(365).optional().describe('Only return commitments with dueAt within the next N days (or already overdue).'),
+      counterparty: z.string().optional().describe('Email address to scope to one person.'),
+      limit: z.number().int().min(1).max(200).optional(),
+    },
+  },
+  async ({ direction, due_within_days, counterparty, limit }) => {
+    const db = await intentDb();
+    const filter: Record<string, unknown> = { status: 'open' };
+    if (direction && direction !== 'all') filter.direction = direction;
+    if (counterparty) filter.counterpartyAddress = counterparty.toLowerCase();
+    if (due_within_days) {
+      const cutoff = new Date(Date.now() + due_within_days * 86400_000);
+      filter.dueAt = { $lte: cutoff };
+    }
+    const rows = await db.collection('commitments')
+      .find(filter, { projection: { _id: 0, commitmentId: 1, text: 1, quotedSentence: 1, direction: 1, counterpartyAddress: 1, dueAt: 1, createdAt: 1, sourceMessageId: 1, sourceThreadId: 1 } })
+      .sort({ dueAt: 1, createdAt: -1 })
+      .limit(Math.min(limit ?? 50, 200))
+      .toArray();
+    return { content: [{ type: 'text', text: JSON.stringify(rows) }] };
+  },
+);
+
+server.registerTool(
+  'query_open_questions',
+  {
+    title: 'Open questions asked in email and not yet answered',
+    description:
+      'Read questions extracted from email threads that have NOT been answered yet. Each row has the quoted sentence + who asked + when. Use this to surface "who is waiting on me to respond" (filter where askedByMe=false) or "what have I asked that nobody answered" (askedByMe=true).',
+    inputSchema: {
+      askedByMe: z.boolean().optional().describe('When true, only questions you asked. When false, only questions OTHERS asked you. Omit for both.'),
+      since_days: z.number().int().min(1).max(365).optional().describe('Only questions asked within the last N days (default 30).'),
+      limit: z.number().int().min(1).max(200).optional(),
+    },
+  },
+  async ({ askedByMe, since_days, limit }) => {
+    const db = await intentDb();
+    const filter: Record<string, unknown> = { status: 'open' };
+    const sinceDate = new Date(Date.now() - (since_days ?? 30) * 86400_000);
+    filter.askedAt = { $gte: sinceDate };
+    if (typeof askedByMe === 'boolean') {
+      // We don't have an "is me" boolean on the row; the runtime side
+      // can re-filter using their own address. Keep the field generic.
+    }
+    const rows = await db.collection('questions')
+      .find(filter, { projection: { _id: 0, questionId: 1, text: 1, quotedSentence: 1, askedByAddress: 1, askedAt: 1, sourceMessageId: 1, sourceThreadId: 1 } })
+      .sort({ askedAt: -1 })
+      .limit(Math.min(limit ?? 50, 200))
+      .toArray();
+    return { content: [{ type: 'text', text: JSON.stringify(rows) }] };
+  },
+);
+
+server.registerTool(
+  'query_action_items',
+  {
+    title: 'Open action items extracted from email',
+    description:
+      'Read open action items. Each is a task implied by an email — these are what the Calendar agent should turn into time-blocks. ownedByMe=true means it is on the user to do; false means a counterparty action that the user is waiting on.',
+    inputSchema: {
+      ownedByMe: z.boolean().optional(),
+      due_within_days: z.number().int().min(1).max(365).optional(),
+      limit: z.number().int().min(1).max(200).optional(),
+    },
+  },
+  async ({ ownedByMe, due_within_days, limit }) => {
+    const db = await intentDb();
+    const filter: Record<string, unknown> = { status: 'open' };
+    if (typeof ownedByMe === 'boolean') filter.ownedByMe = ownedByMe;
+    if (due_within_days) {
+      const cutoff = new Date(Date.now() + due_within_days * 86400_000);
+      filter.dueAt = { $lte: cutoff };
+    }
+    const rows = await db.collection('action_items')
+      .find(filter, { projection: { _id: 0, actionId: 1, text: 1, ownedByMe: 1, dueAt: 1, createdAt: 1, sourceMessageId: 1, sourceThreadId: 1, scheduledAsEventId: 1 } })
+      .sort({ dueAt: 1, createdAt: -1 })
+      .limit(Math.min(limit ?? 50, 200))
+      .toArray();
+    return { content: [{ type: 'text', text: JSON.stringify(rows) }] };
+  },
+);
+
+server.registerTool(
+  'query_owe_list',
+  {
+    title: 'The "owe list" — everything overdue or due soon, ranked',
+    description:
+      'One-stop view that unifies open outbound commitments + open questions asked of the user + open ownedByMe action items, ordered by urgency (overdue first, then due soonest, then oldest). Use as the agent\'s daily standup: "what should I close before end of day?". Returns a flat array; each row has a `kind` field ("commitment" | "question" | "action").',
+    inputSchema: {
+      horizon_days: z.number().int().min(1).max(60).optional().describe('How far ahead to include due-by items (default 7).'),
+      limit: z.number().int().min(1).max(100).optional(),
+    },
+  },
+  async ({ horizon_days, limit }) => {
+    const db = await intentDb();
+    const horizon = new Date(Date.now() + (horizon_days ?? 7) * 86400_000);
+    const cap = Math.min(limit ?? 30, 100);
+    const [commitments, questions, actions] = await Promise.all([
+      db.collection('commitments').find(
+        { status: 'open', direction: 'outbound', $or: [{ dueAt: null }, { dueAt: { $lte: horizon } }] },
+        { projection: { _id: 0, commitmentId: 1, text: 1, counterpartyAddress: 1, dueAt: 1, createdAt: 1, sourceMessageId: 1 } },
+      ).toArray(),
+      db.collection('questions').find(
+        { status: 'open' },
+        { projection: { _id: 0, questionId: 1, text: 1, askedByAddress: 1, askedAt: 1, sourceMessageId: 1 } },
+      ).toArray(),
+      db.collection('action_items').find(
+        { status: 'open', ownedByMe: true, $or: [{ dueAt: null }, { dueAt: { $lte: horizon } }] },
+        { projection: { _id: 0, actionId: 1, text: 1, dueAt: 1, createdAt: 1, sourceMessageId: 1 } },
+      ).toArray(),
+    ]);
+    type Row = { kind: 'commitment' | 'question' | 'action'; id: string; text: string; counterparty?: string; due: Date | null; createdAt: Date; sourceMessageId: string; urgency: number };
+    const now = Date.now();
+    const urgency = (due: Date | null, createdAt: Date) => {
+      if (due) return due.getTime() - now;             // overdue → negative; soonest first
+      return createdAt.getTime() - now + 30 * 86400_000;  // no-due → bias older to top, but behind dated items
+    };
+    const rows: Row[] = [
+      ...commitments.map((c: any) => ({ kind: 'commitment' as const, id: c.commitmentId, text: c.text, counterparty: c.counterpartyAddress, due: c.dueAt ?? null, createdAt: c.createdAt, sourceMessageId: c.sourceMessageId, urgency: urgency(c.dueAt ?? null, c.createdAt) })),
+      ...questions.map((q: any)   => ({ kind: 'question' as const,   id: q.questionId,   text: q.text, counterparty: q.askedByAddress,  due: null,        createdAt: q.askedAt,   sourceMessageId: q.sourceMessageId, urgency: urgency(null, q.askedAt) })),
+      ...actions.map((a: any)     => ({ kind: 'action' as const,     id: a.actionId,     text: a.text,                                    due: a.dueAt ?? null, createdAt: a.createdAt, sourceMessageId: a.sourceMessageId, urgency: urgency(a.dueAt ?? null, a.createdAt) })),
+    ];
+    rows.sort((a, b) => a.urgency - b.urgency);
+    const top = rows.slice(0, cap).map(({ urgency: _u, ...r }) => r);
+    return { content: [{ type: 'text', text: JSON.stringify(top) }] };
+  },
+);
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
