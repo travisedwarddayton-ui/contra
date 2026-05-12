@@ -122,6 +122,51 @@ describe('C-AUTH — Missing Google Calendar scope is surfaced as a one-click re
   });
 });
 
+describe('C-DETAILS — Every event has a description + slots are clickable (Travis 2026-05-12: "those timeslots shall have a description. AND those slots should be clickable")', () => {
+  it('create_calendar_event schema marks description REQUIRED', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync('/Users/travisdayton/code/contra/src/agents/tools.ts', 'utf8');
+    const block = src.slice(src.indexOf("name: 'create_calendar_event'"), src.indexOf("name: 'update_calendar_event'"));
+    assert.match(block, /required:\s*\[[^\]]*['"]description['"][^\]]*\]/,
+      'create_calendar_event must have "description" in its required[] list — events without descriptions are mystery blocks');
+  });
+
+  it('Calendar prompt mandates description on every event write', async () => {
+    const tid = await getTenantId();
+    if (!tid) { console.warn('skip'); return; }
+    await withDb(tenantDbName(tid), async (db) => {
+      const cfg = await db.collection('agent_configs')
+        .findOne({ agentId: 'calendar' }, { projection: { systemPrompt: 1 } });
+      if (!cfg) return;
+      assert.match(cfg.systemPrompt, /MUST include a description|EVERY create_calendar_event/i,
+        'systemPrompt must explicitly demand a description on every create_calendar_event call');
+      assert.match(cfg.systemPrompt, /Source:/,
+        'systemPrompt must define a description format that includes a "Source:" line');
+    });
+  });
+
+  it('Front-end event click opens a detail popover (not just pre-fills chat)', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync('/Users/travisdayton/code/contra/public/app.js', 'utf8');
+    assert.match(src, /openEventDetail\s*\(/,
+      'app.js must define openEventDetail to render the popover');
+    assert.match(src, /cal-event-detail/,
+      'app.js must use the cal-event-detail DOM hook');
+    // The old "prefill chat" path was the failure mode — verify it's gone.
+    assert.ok(!/ta\.value\s*=\s*`Tell me about/.test(src),
+      'app.js must NOT prefill the chat textarea on event click — that was the previous broken UX');
+  });
+
+  it('Popover CSS is wired (cal-event-detail class styled)', async () => {
+    const { readFileSync } = await import('node:fs');
+    const css = readFileSync('/Users/travisdayton/code/contra/public/style.css', 'utf8');
+    assert.match(css, /\.cal-event-detail\s*\{/,
+      'style.css must declare .cal-event-detail');
+    assert.match(css, /\.cal-event-detail-body/,
+      'style.css must declare .cal-event-detail-body (the description container)');
+  });
+});
+
 describe('C-LIMITS — Email tools have generous ceilings for broad scans (Travis 2026-05-12: "I don\'t think it is reading all my emails")', () => {
   it('Gmail metadata fetches are concurrency-limited + retry on 429 (no more "0 emails" from one rate-limit)', async () => {
     const { readFileSync } = await import('node:fs');

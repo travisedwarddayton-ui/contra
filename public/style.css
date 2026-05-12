@@ -1833,3 +1833,68 @@ html, body { height: 100%; font-family: var(--font); font-size: 14px; }
   color: #fca5a5;
   font-size: 12px;
 }
+
+/* Calendar-event detail popover — Travis 2026-05-12: "those slots should
+   be clickable". Anchored next to the clicked event block in the grid;
+   shows title, time, description (the WHY of the slot), and any
+   attendees / meeting URL. Closes on outside click or Esc. */
+.cal-event-detail {
+  position: fixed;
+  width: 340px;
+  max-height: 70vh;
+  overflow-y: auto;
+  background: #fff;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  border-radius: 10px;
+  box-shadow: 0 12px 36px rgba(15, 23, 42, 0.18);
+  z-index: 1000;
+  font-size: 13px;
+  color: #1f2937;
+  animation: cal-detail-in .12s ease-out;
+}
+@keyframes cal-detail-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.cal-event-detail-header {
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 12px 14px 6px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+}
+.cal-event-detail-title {
+  flex: 1;
+  font-size: 15px; font-weight: 600; color: #0f172a;
+  line-height: 1.3;
+}
+.cal-event-detail-close {
+  background: none; border: none; cursor: pointer;
+  font-size: 20px; line-height: 1; color: #94a3b8;
+  padding: 0 4px;
+}
+.cal-event-detail-close:hover { color: #475569; }
+.cal-event-detail-time {
+  padding: 6px 14px;
+  font-size: 12px; color: #64748b; font-weight: 500;
+}
+.cal-event-detail-row {
+  padding: 4px 14px;
+  font-size: 12px; color: #334155;
+}
+.cal-event-detail-row b { color: #0f172a; font-weight: 600; margin-right: 4px; }
+.cal-event-detail-row a { color: var(--accent); text-decoration: none; }
+.cal-event-detail-row a:hover { text-decoration: underline; }
+.cal-event-detail-body {
+  padding: 10px 14px 12px;
+  font-size: 13px; line-height: 1.5; color: #1f2937;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  margin-top: 4px;
+}
+.cal-event-detail-body p { margin: 0 0 8px; }
+.cal-event-detail-body p:last-child { margin-bottom: 0; }
+.cal-event-detail-footer {
+  padding: 8px 14px 12px;
+  font-size: 12px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+}
+.cal-event-detail-footer a { color: var(--accent); text-decoration: none; }
+.cal-event-detail-footer a:hover { text-decoration: underline; }

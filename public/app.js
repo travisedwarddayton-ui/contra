@@ -363,21 +363,82 @@ function renderCalendarGrid() {
   }
   body.appendChild(blocks);
   body.querySelectorAll('.calview-event').forEach((el) => {
-    el.addEventListener('click', () => {
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
       calSelectedEventId = el.dataset.id;
       body.querySelectorAll('.calview-event.selected').forEach(x => x.classList.remove('selected'));
       el.classList.add('selected');
-      // Auto-prompt with the event title — the chat already has every event
-      // in context, no need to re-fetch.
       const ev = calEvents.find(e => e.id === calSelectedEventId);
-      if (ev) {
-        const ta = document.getElementById('cal-input');
-        ta.value = `Tell me about "${ev.title}"`;
-        ta.dispatchEvent(new Event('input'));
-        ta.focus();
-      }
+      if (ev) openEventDetail(ev, el);
     });
   });
+}
+
+/**
+ * Detail popover anchored to a clicked event block. Shows the title,
+ * time, source/description, and any attendees + meeting URL. Click
+ * anywhere else (or press Esc) to close. Travis 2026-05-12: "those
+ * slots should be clickable" — the previous click-prefills-chat was
+ * not what the user expected. They want to see WHY the slot exists.
+ */
+function openEventDetail(ev, anchorEl) {
+  // Tear down any prior popover so opening a new event closes the old.
+  document.getElementById('cal-event-detail')?.remove();
+
+  const desc = (ev.description ?? '').trim();
+  const start = new Date(ev.start);
+  const end   = new Date(ev.end);
+  const sameDay = start.toDateString() === end.toDateString();
+  const timeStr = ev.isAllDay
+    ? `${start.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })} · all day`
+    : `${start.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })} · ${fmtTime(ev.start)}–${fmtTime(ev.end)}${sameDay ? '' : ' (' + end.toLocaleDateString() + ')'}`;
+
+  const pop = document.createElement('div');
+  pop.id = 'cal-event-detail';
+  pop.className = 'cal-event-detail';
+  pop.innerHTML = `
+    <div class="cal-event-detail-header">
+      <div class="cal-event-detail-title">${esc(ev.title)}</div>
+      <button class="cal-event-detail-close" title="Close">×</button>
+    </div>
+    <div class="cal-event-detail-time">${esc(timeStr)}</div>
+    ${ev.location   ? `<div class="cal-event-detail-row"><b>Where:</b> ${esc(ev.location)}</div>` : ''}
+    ${ev.meetingUrl ? `<div class="cal-event-detail-row"><a href="${esc(ev.meetingUrl)}" target="_blank" rel="noopener">Join meeting</a></div>` : ''}
+    ${ev.attendees?.length > 0
+      ? `<div class="cal-event-detail-row"><b>Who:</b> ${esc(ev.attendees.map(a => a.name ?? a.email).join(', '))}</div>`
+      : ''}
+    <div class="cal-event-detail-body">${
+      desc
+        ? renderMarkdown(desc)
+        : '<span style="color:#94a3b8;font-style:italic">No description.</span>'
+    }</div>
+    ${ev.htmlLink ? `<div class="cal-event-detail-footer"><a href="${esc(ev.htmlLink)}" target="_blank" rel="noopener">Open in Google Calendar</a></div>` : ''}
+  `;
+  document.body.appendChild(pop);
+
+  // Position anchored to the clicked block — to the right of it if there's
+  // room, otherwise to the left.
+  const r = anchorEl.getBoundingClientRect();
+  const popW = 340;
+  const left = r.right + popW + 16 < window.innerWidth ? r.right + 8 : Math.max(8, r.left - popW - 8);
+  const top  = Math.min(window.innerHeight - 280, Math.max(8, r.top));
+  pop.style.left = `${left}px`;
+  pop.style.top  = `${top}px`;
+
+  // Dismiss on outside click / Esc.
+  const close = () => {
+    pop.remove();
+    document.removeEventListener('click', onOutsideClick);
+    document.removeEventListener('keydown', onKey);
+  };
+  const onOutsideClick = (e) => { if (!pop.contains(e.target) && e.target !== anchorEl) close(); };
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  // defer attaching so the current click event doesn't immediately close it
+  setTimeout(() => {
+    document.addEventListener('click', onOutsideClick);
+    document.addEventListener('keydown', onKey);
+  }, 0);
+  pop.querySelector('.cal-event-detail-close').addEventListener('click', close);
 }
 
 function renderCalendarRail() {
@@ -393,13 +454,10 @@ function renderCalendarRail() {
     ? '<div class="calview-rail-empty">No further events this week.</div>'
     : upcoming.map(railRow).join('');
   document.querySelectorAll('.calview-rail-row').forEach((el) => {
-    el.addEventListener('click', () => {
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
       const ev = calEvents.find(e => e.id === el.dataset.id);
-      if (!ev) return;
-      const ta = document.getElementById('cal-input');
-      ta.value = `Tell me about "${ev.title}"`;
-      ta.dispatchEvent(new Event('input'));
-      ta.focus();
+      if (ev) openEventDetail(ev, el);
     });
   });
 }

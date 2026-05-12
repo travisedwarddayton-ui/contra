@@ -183,22 +183,22 @@ const CALENDAR_TOOLS: Tool[] = [
   {
     name: 'create_calendar_event',
     description:
-      'Create a new event on the primary calendar. Use this when the user has explicitly asked you to ' +
-      'add an event OR when you have surfaced a recommendation from email/inbox context and the user has confirmed. ' +
-      'Always state the exact event you are about to create (title, start, end) BEFORE calling this tool, so the ' +
-      'user can correct you. One event per call.',
+      'Create a new event on the primary calendar. The event MUST include a description explaining why it exists — ' +
+      'the description is what the user sees on click. Use this when the user has explicitly asked OR when you have ' +
+      'surfaced a recommendation from email/inbox/finance context. State the exact event (title, start, end) BEFORE ' +
+      'calling. One event per call.',
     input_schema: {
       type: 'object',
       properties: {
         summary:     { type: 'string', description: 'Event title (shows on the calendar).' },
-        description: { type: 'string', description: 'Optional longer description / agenda / source reference.' },
+        description: { type: 'string', description: 'REQUIRED. What the user sees on click. Format: "<why this slot exists>\\n\\nSource: <signal origin — email subject + date, Holded invoice ref, etc.>". No event without a description.' },
         location:    { type: 'string', description: 'Optional physical location or meeting URL.' },
         start:       { type: 'string', description: 'ISO 8601 start time (with timezone offset).' },
         end:         { type: 'string', description: 'ISO 8601 end time (with timezone offset).' },
         time_zone:   { type: 'string', description: 'IANA timezone (e.g. America/New_York). Defaults to the calendar default.' },
         attendees:   { type: 'array', description: 'Optional array of attendee email addresses (strings).' },
       },
-      required: ['summary', 'start', 'end'],
+      required: ['summary', 'description', 'start', 'end'],
     },
   },
   {
