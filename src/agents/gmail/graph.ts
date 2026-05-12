@@ -50,6 +50,7 @@ import { getValidAccessToken } from '../../core/oauth-refresh.js';
 import { persistCanonicalEmails } from '../../core/canonical/persist-emails.js';
 import { runEmailDAGForThread } from '../email/dag-graph.js';
 import { runEmailClusterRefresh } from '../email/cluster-graph.js';
+import { runEmailCrossLinkRefresh } from '../email/crosslink-graph.js';
 import type { CanonicalEmail } from '../../core/canonical/email.js';
 export type { CanonicalEmail } from '../../core/canonical/email.js';
 
@@ -364,13 +365,32 @@ const refreshGraphBuilder = new StateGraph(RefreshState)
       });
     return {};
   })
+  // Email DAG γ — cross-graph linker: invite-strict + transaction
+  // regex + vector fallback. Fire-and-forget; idempotent. Skipped on
+  // empty refreshes (nothing to link). Travis 2026-05-12 phase γ.
+  .addNode('cross_link', async (state) => {
+    if (state.canonical.length === 0) return {};
+    runEmailCrossLinkRefresh({ tenantId: state.tenantId, windowDays: 90 })
+      .then((r) => {
+        if (r.outcome !== 'linked') {
+          console.warn(`[email-crosslink] tenant=${state.tenantId} outcome=${r.outcome} reason=${r.reason ?? ''}`);
+          return;
+        }
+        console.log(`[email-crosslink] tenant=${state.tenantId} emails=${r.emailsScanned} eventLinks=${r.eventLinksWritten} (invite=${r.inviteMatches} vector=${r.vectorMatches}) txnLinks=${r.transactionLinksWritten}`);
+      })
+      .catch((err: any) => {
+        console.warn(`[email-crosslink] tenant=${state.tenantId} failed: ${err?.message ?? err}`);
+      });
+    return {};
+  })
   .addEdge(START, 'refresh-token')
   .addConditionalEdges('refresh-token', (s) => (s.needsReauth ? END : 'search'))
   .addConditionalEdges('search', (s) => (s.needsReauth ? END : 'canonicalize'))
   .addEdge('canonicalize', 'persist')
   .addEdge('persist', 'extract_intent')
   .addEdge('extract_intent', 'cluster_refresh')
-  .addEdge('cluster_refresh', END);
+  .addEdge('cluster_refresh', 'cross_link')
+  .addEdge('cross_link', END);
 
 export async function invokeRefresh(tenantId: TenantId): Promise<{ count: number; needsReauth: boolean }> {
   const compiled = await compileFor(tenantId, refreshGraphBuilder);

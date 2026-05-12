@@ -188,6 +188,10 @@ export const ENTITIES: EntitySchema[] = [
       { fields: { source: 1, type: 1, date: -1 } }, // narrowest common query
       { fields: { partyId: 1, date: -1 } },       // "transactions with this customer"
       { fields: { status: 1 } },
+      // Email DAG γ — needed for invoice-number → transaction match
+      // when cross-linking an email body's regex-extracted reference
+      // back to the transaction that closes the loop.
+      { fields: { reference: 1 } },
     ],
     vectorEmbedding: true,
     graphIndexes: ['source', 'date', 'direction'],
@@ -516,6 +520,22 @@ export const RUNTIME_COLLECTIONS: RuntimeCollectionSchema[] = [
       { fields: { jobId: 1 }, unique: true },
       { fields: { enqueuedAt: -1 } },
       { fields: { agentId: 1, integrationId: 1 } },
+    ],
+  },
+  {
+    // Email DAG γ — denormalised lookup table for cross-graph edges.
+    // The authoritative store is FalkorDB; this collection mirrors the
+    // edges so the agent can answer "what does this email link to?" /
+    // "what emails link to this event/transaction?" without writing
+    // Cypher in tool implementations.
+    name: 'EmailLinks',
+    collection: 'email_links',
+    description: 'Mirror of (:Email)-[:REFERENCES_*]->(:CalendarEvent|:Transaction) edges. One row per edge. Keyed by composite (messageId, targetKind, targetId).',
+    indexes: [
+      { fields: { messageId: 1, targetKind: 1 } },
+      { fields: { targetKind: 1, targetId: 1 } }, // "emails for this event"
+      { fields: { sourceThreadId: 1, targetKind: 1 } },
+      { fields: { createdAt: -1 } },
     ],
   },
   {

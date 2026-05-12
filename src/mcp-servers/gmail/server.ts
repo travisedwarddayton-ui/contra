@@ -548,6 +548,95 @@ server.registerTool(
 );
 
 // ---------------------------------------------------------------------------
+// Email DAG γ — cross-graph link query tools
+// ---------------------------------------------------------------------------
+//
+// Travis 2026-05-12 phase γ. Read from the email_links collection
+// populated by EmailCrossLinkGraph — every row is one (:Email)-[…]->
+// (:CalendarEvent|:Transaction) edge.
+//
+//   query_event_emails       — "what emails reference this event?"
+//   query_transaction_emails — "what emails reference this transaction?"
+//   query_email_context      — "what does this one email link to?"
+
+server.registerTool(
+  'query_event_emails',
+  {
+    title: 'Emails that reference a calendar event',
+    description:
+      'Given a calendar eventId, returns the emails the platform has cross-linked to that event (invite confirmations, follow-ups, agendas). Each row carries matchSource ("invite" or "vector") + score so the agent can weight confidence.',
+    inputSchema: {
+      eventId: z.string().describe('CalendarEvent.eventId — same value returned by query_topic_summary / calendar tools.'),
+      limit:   z.number().int().min(1).max(50).optional(),
+    },
+  },
+  async ({ eventId, limit }) => {
+    const db = await intentDb();
+    const rows = await db.collection('email_links')
+      .find(
+        { targetKind: 'CalendarEvent', targetId: eventId },
+        { projection: { _id: 0, messageId: 1, sourceThreadId: 1, matchSource: 1, score: 1, evidence: 1, createdAt: 1 } },
+      )
+      .sort({ createdAt: -1 })
+      .limit(Math.min(limit ?? 20, 50))
+      .toArray();
+    return { content: [{ type: 'text', text: JSON.stringify(rows) }] };
+  },
+);
+
+server.registerTool(
+  'query_transaction_emails',
+  {
+    title: 'Emails that reference a transaction',
+    description:
+      'Given a transactionId, returns the emails that mention it (typically: the invoice email, payment confirmation, dispute thread). Each row carries the matched reference + confidence (1=reference only, 2=ref+amount or ref+party, 3=all three). Use this to surface "the email behind this number".',
+    inputSchema: {
+      transactionId: z.string(),
+      limit:         z.number().int().min(1).max(50).optional(),
+    },
+  },
+  async ({ transactionId, limit }) => {
+    const db = await intentDb();
+    const rows = await db.collection('email_links')
+      .find(
+        { targetKind: 'Transaction', targetId: transactionId },
+        { projection: { _id: 0, messageId: 1, sourceThreadId: 1, reference: 1, amountConfirmed: 1, partyConfirmed: 1, confidence: 1, createdAt: 1 } },
+      )
+      .sort({ confidence: -1, createdAt: -1 })
+      .limit(Math.min(limit ?? 20, 50))
+      .toArray();
+    return { content: [{ type: 'text', text: JSON.stringify(rows) }] };
+  },
+);
+
+server.registerTool(
+  'query_email_context',
+  {
+    title: 'Cross-graph context for one email',
+    description:
+      'Given a Gmail messageId, returns every cross-link the platform has on it: calendar events it references, transactions it references, plus its thread. Use when the agent needs the full "what is this email about" answer in one call.',
+    inputSchema: {
+      messageId: z.string(),
+    },
+  },
+  async ({ messageId }) => {
+    const db = await intentDb();
+    const links = await db.collection('email_links')
+      .find({ messageId }, { projection: { _id: 0 } })
+      .sort({ targetKind: 1 })
+      .toArray();
+    const eventLinks = links.filter((l: any) => l.targetKind === 'CalendarEvent');
+    const txnLinks   = links.filter((l: any) => l.targetKind === 'Transaction');
+    return {
+      content: [{
+        type: 'text',
+        text: JSON.stringify({ messageId, eventLinks, transactionLinks: txnLinks }),
+      }],
+    };
+  },
+);
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
