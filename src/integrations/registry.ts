@@ -189,25 +189,25 @@ export const INTEGRATION_CATALOG: IntegrationMeta[] = [
     guidance: 'Instagram Business API is part of the Meta Graph API. Requires a Facebook Page linked to the Instagram Business account + Meta App Review for instagram_basic, instagram_manage_insights, pages_show_list scopes.',
   },
   {
-    id: 'whatsapp_business',
-    name: 'WhatsApp Business',
+    id: 'whatsapp',
+    name: 'WhatsApp',
     icon: '💬',
-    description: 'Messages + templates from WhatsApp Business Cloud API. Logged to the whatsapp_messages table for chat + RAG.',
-    authType: 'partner',
+    description: 'Link your personal WhatsApp as a device. Messages stream into the whatsapp_messages table for chat + RAG.',
+    // Linked-device pairing (same protocol as WhatsApp Web). User opens
+    // WhatsApp → Settings → Linked Devices → scans the QR our wizard
+    // shows. We become a virtual device on their account and receive
+    // all messages in real time. Travis 2026-05-12: "you took the wrong
+    // approach for WhatsApp integration. You can link WhatsApp as
+    // another device, what you did was related to WA Business."
+    // See feedback memory: feedback_messaging_linked_device.md.
+    authType: 'agent',
+    agenticLogin: true,
     category: 'comms',
-    // Scaffold lives in src/agents/whatsapp/* + src/mcp-servers/whatsapp/*.
-    // Data ingestion path lights up once a WhatsApp Business Account
-    // (WABA) is provisioned and the webhook URL configured against this
-    // tenant — handled out-of-band per Meta's partner-approval flow.
-    // We ship the table + MCP read tools NOW so the rest of the platform
-    // (Insights, Calendar, Master) can pull WhatsApp data the moment a
-    // single test message is written. Travis 2026-05-12 directive.
     comingSoon: false,
-    onboardingComplexity: 'partner-approval',
-    countryHint: 'ES',
-    tags: ['whatsapp', 'messaging', 'orders', 'spain', 'meta', 'cloud api'],
-    docsUrl: 'https://developers.facebook.com/docs/whatsapp/cloud-api/',
-    guidance: 'WhatsApp Business Cloud API requires (1) a WhatsApp Business Account (WABA), (2) a verified phone number not used on any personal WhatsApp, (3) a Meta Business verification, (4) message templates pre-approved by Meta for outbound use. Inbound/reply messages are unrestricted once set up. Typical setup: 3–10 days. Once the webhook URL is configured against this tenant, messages stream into the per-tenant `whatsapp_messages` table.',
+    onboardingComplexity: 'instant',
+    tags: ['whatsapp', 'messaging', 'linked device', 'wa web', 'personal'],
+    docsUrl: 'https://faq.whatsapp.com/378279804439436',
+    guidance: 'Open WhatsApp on your phone → Settings → Linked Devices → "Link a Device" → scan the QR code shown in the wizard. Contra appears as another device on your WhatsApp account and receives messages in real time. Works with your personal WhatsApp — no WhatsApp Business account, no Meta approval, no separate phone number. Pairing typically takes < 30 seconds.',
   },
 
   // ─── Delivery (Spain-first + global) ──────────────────────────────────────

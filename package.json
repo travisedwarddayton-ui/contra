@@ -8,13 +8,14 @@
     "build": "tsc",
     "dev": "tsx watch src/server.ts",
     "start": "node dist/server.js",
-    "test":             "node --import tsx --test tests/holded-units.test.mjs tests/holded-integration.test.mjs tests/calendar-contract.test.mjs tests/insights-contract.test.mjs tests/whatsapp-contract.test.mjs",
-    "test:unit":        "node --import tsx --test tests/holded-units.test.mjs",
+    "test": "node --import tsx --test tests/holded-units.test.mjs tests/holded-integration.test.mjs tests/calendar-contract.test.mjs tests/insights-contract.test.mjs tests/whatsapp-contract.test.mjs",
+    "test:unit": "node --import tsx --test tests/holded-units.test.mjs",
     "test:integration": "node --import tsx --test tests/holded-integration.test.mjs",
-    "test:calendar":    "node --import tsx --test tests/calendar-contract.test.mjs",
-    "test:insights":    "node --import tsx --test tests/insights-contract.test.mjs",
-    "reingest:holded":  "node --import tsx scripts/holded-reingest.mjs",
-    "reprovision":      "node --import tsx scripts/reprovision-agents.mjs"
+    "test:calendar": "node --import tsx --test tests/calendar-contract.test.mjs",
+    "test:insights": "node --import tsx --test tests/insights-contract.test.mjs",
+    "test:whatsapp": "node --import tsx --test tests/whatsapp-contract.test.mjs",
+    "reingest:holded": "node --import tsx scripts/holded-reingest.mjs",
+    "reprovision": "node --import tsx scripts/reprovision-agents.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.27.0",
@@ -24,6 +25,7 @@
     "@langchain/mcp-adapters": "^1.1.3",
     "@types/pdf-parse": "^1.1.5",
     "@types/ws": "^8.18.1",
+    "@whiskeysockets/baileys": "^7.0.0-rc10",
     "bullmq": "^5.76.6",
     "connect-mongo": "^5.1.0",
     "dotenv": "^16.4.5",
@@ -37,6 +39,7 @@
     "node-forge": "^1.4.0",
     "pdf-parse": "^2.4.5",
     "playwright-core": "^1.59.1",
+    "qrcode": "^1.5.4",
     "uuid": "^10.0.0",
     "ws": "^8.20.0"
   },
@@ -45,6 +48,7 @@
     "@types/express-session": "^1.18.0",
     "@types/node": "^22.0.0",
     "@types/node-forge": "^1.3.14",
+    "@types/qrcode": "^1.5.6",
     "@types/uuid": "^10.0.0",
     "tsx": "^4.16.2",
     "typescript": "^5.5.4"

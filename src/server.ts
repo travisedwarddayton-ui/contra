@@ -14,6 +14,7 @@ import {
 } from './server/remote-browser.js';
 import { attachDocumentChatRoutes } from './server/document-chat.js';
 import { attachCalendarViewRoutes } from './server/calendar-view.js';
+import { attachWhatsAppConnectRoutes } from './server/whatsapp-connect.js';
 import {
   loadConversation,
   appendTurnPair,
@@ -518,6 +519,7 @@ attachDocumentChatRoutes(app);
 // attendees (Gmail MCP) so the agent can answer prep questions without
 // the user manually picking emails. See server/calendar-view.ts.
 attachCalendarViewRoutes(app);
+attachWhatsAppConnectRoutes(app);
 
 app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
   const { id } = req.params;
