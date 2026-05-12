@@ -292,6 +292,128 @@ server.registerTool(
   },
 );
 
+// ---- purge_self_authored_events ------------------------------------------
+//
+// RECONCILER PRIMITIVE (Travis 2026-05-12).
+//
+// "Every time I say to rebuild the week, the expected result is that a
+// new DAG will be created and the calendar entries should reflect that."
+//
+// Without this tool, "rebuild" can only add, never replace — the
+// calendar drifts further from the agent's intended state every time.
+// This tool implements the destructive half of the reconciler: scope
+// is HARD-CONSTRAINED to events the agent itself authored, identified
+// by the description marker the agent already stamps on every block.
+//
+// Safety rails (all enforced server-side, NOT just by the agent):
+//   1. We MERGE-filter on the description marker before deleting. A
+//      real user-created meeting or a Google Calendar invite without
+//      that marker is NEVER touched, period.
+//   2. The marker must literally appear in description — substring
+//      match. Empty / null descriptions never qualify.
+//   3. Cancelled events are skipped (already deleted on Google's side).
+//   4. The result lists every deleted event so the agent can show the
+//      user what was cleared.
+//
+// This is destructive but the destruction is bounded to the agent's
+// own output. Real meetings stay. Self-authored blocks get cleared so
+// the next plan can write a fresh DAG.
+
+const SELF_AUTHOR_MARKER = 'Source: Calendar agent optimisation';
+
+server.registerTool(
+  'purge_self_authored_events',
+  {
+    title: 'Delete the calendar-agent\'s own events in a window (for "rebuild")',
+    description:
+      'DESTRUCTIVE: deletes events the calendar agent itself created (events whose ' +
+      'description contains "' + SELF_AUTHOR_MARKER + '") within [timeMin, timeMax]. ' +
+      'Real meetings, invites, and any user-created events are NEVER touched — only ' +
+      'self-authored optimisation blocks are eligible. Call this FIRST when the user ' +
+      'asks to "rebuild" / "start over" / "reset" / "replan" their week, then plan + ' +
+      'create the new DAG. Returns the count and list of deleted events for audit.',
+    inputSchema: {
+      calendarId: z.string().optional().describe('Calendar id. Default: "primary".'),
+      timeMin:    z.string().describe('ISO 8601 lower bound for the purge window (inclusive).'),
+      timeMax:    z.string().describe('ISO 8601 upper bound for the purge window (exclusive).'),
+      dry_run:    z.boolean().optional().describe('When true, returns what WOULD be deleted without actually deleting. Default false.'),
+    },
+  },
+  async ({ calendarId, timeMin, timeMax, dry_run }) => {
+    const cal   = calClient();
+    const calId = calendarId ?? 'primary';
+    const lo    = new Date(timeMin);
+    const hi    = new Date(timeMax);
+    if (!Number.isFinite(lo.getTime()) || !Number.isFinite(hi.getTime()) || hi.getTime() <= lo.getTime()) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ reason: 'invalid_range', message: `bad timeMin/timeMax: ${timeMin} → ${timeMax}` }) }],
+      };
+    }
+
+    const probe = await cal.events.list({
+      calendarId:   calId,
+      timeMin:      lo.toISOString(),
+      timeMax:      hi.toISOString(),
+      singleEvents: true,
+      orderBy:      'startTime',
+      maxResults:   250,
+    });
+    const candidates = (probe.data.items ?? []).filter((e) => {
+      if (e.status === 'cancelled') return false;
+      const desc = e.description ?? '';
+      return desc.includes(SELF_AUTHOR_MARKER);
+    });
+
+    const summary = candidates.map((e) => ({
+      id:      e.id,
+      summary: e.summary ?? '',
+      start:   e.start?.dateTime ?? e.start?.date ?? null,
+      end:     e.end?.dateTime   ?? e.end?.date   ?? null,
+    }));
+
+    if (dry_run || candidates.length === 0) {
+      return {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            window:  { timeMin, timeMax },
+            dry_run: !!dry_run,
+            deleted: 0,
+            wouldDelete: candidates.length,
+            events:  summary,
+          }),
+        }],
+      };
+    }
+
+    let deleted = 0;
+    const failures: Array<{ id: string; error: string }> = [];
+    for (const ev of candidates) {
+      if (!ev.id) continue;
+      try {
+        await cal.events.delete({ calendarId: calId, eventId: ev.id });
+        deleted += 1;
+      } catch (err: any) {
+        failures.push({ id: ev.id, error: err?.message ?? String(err) });
+      }
+    }
+    process.stderr.write(`[mcp-google-calendar] purge_self_authored_events window=${timeMin}..${timeMax} deleted=${deleted} failed=${failures.length}\n`);
+    return {
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          window:   { timeMin, timeMax },
+          dry_run:  false,
+          deleted,
+          failures,
+          events:   summary,
+        }),
+      }],
+    };
+  },
+);
+
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------

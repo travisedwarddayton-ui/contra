@@ -221,6 +221,28 @@ const CALENDAR_TOOLS: Tool[] = [
     },
   },
   {
+    name: 'purge_self_authored_events',
+    description:
+      'DESTRUCTIVE — bounded scope. Delete every event in [time_min, time_max] whose ' +
+      'description contains "Source: Calendar agent optimisation" (i.e., events YOU previously ' +
+      'created). Real meetings, Google invites, and any user-created events are NEVER touched — ' +
+      'the server-side filter only matches the self-author marker, and the agent cannot widen it. ' +
+      'Call this FIRST when the user says "rebuild" / "start over" / "reset" / "replan" / ' +
+      '"redo my week" — these verbs mean "I want a fresh DAG, make the calendar reflect it". ' +
+      'After purge, plan the new week and create_calendar_event for each block. DO NOT call this ' +
+      'for "optimise" / "refine" / "improve" — those are incremental edits on top of what exists. ' +
+      'Use dry_run=true if you need to preview what would be deleted before actually deleting.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        time_min: { type: 'string', description: 'ISO 8601 lower bound of the purge window (inclusive). For "rebuild this week": Monday 00:00 in the user\'s tz.' },
+        time_max: { type: 'string', description: 'ISO 8601 upper bound of the purge window (exclusive). For "rebuild this week": Monday 00:00 of NEXT week.' },
+        dry_run:  { type: 'boolean', description: 'When true, returns what would be deleted without actually deleting. Default false.' },
+      },
+      required: ['time_min', 'time_max'],
+    },
+  },
+  {
     name: 'find_free_slots',
     description:
       'Find free time windows in the calendar between time_min and time_max, of at least min_duration_minutes. ' +
@@ -661,6 +683,21 @@ export async function executeTool(
       if (input.start)       args.start       = input.start;
       if (input.end)         args.end         = input.end;
       const raw = await callToolForTenant(tenantId as TenantId, GCAL_MCP_SERVER_NAME, 'update_event', args);
+      return raw;
+    }
+
+    case 'purge_self_authored_events': {
+      // Reconciler primitive (Travis 2026-05-12 — "rebuild = fresh DAG").
+      // Proxies directly to the MCP tool of the same name. The MCP layer
+      // enforces the self-author marker filter — the agent cannot bypass
+      // it from here (no extra params expand the scope).
+      const args: Record<string, unknown> = {
+        calendarId: 'primary',
+        timeMin:    String(input.time_min),
+        timeMax:    String(input.time_max),
+      };
+      if (typeof input.dry_run === 'boolean') args.dry_run = input.dry_run;
+      const raw = await callToolForTenant(tenantId as TenantId, GCAL_MCP_SERVER_NAME, 'purge_self_authored_events', args);
       return raw;
     }
 

@@ -463,6 +463,70 @@ describe('C2-C5 — Calendar prompt is multi-source and write-on-confirmation', 
       'prompt must instruct the agent on the reason="conflict" recovery path');
   });
 
+  it('C9 — MCP purge_self_authored_events is scope-locked to the self-author marker', async () => {
+    // Travis 2026-05-12: "rebuild = fresh DAG, calendar reflects it".
+    // The destructive primitive MUST scope to events the agent itself
+    // authored. Real meetings, Google invites, user-created events are
+    // NEVER touched. The filter is a description substring on the
+    // marker — server-side, not agent-side.
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(
+      '/Users/travisdayton/code/contra/src/mcp-servers/google-calendar/server.ts',
+      'utf8',
+    );
+    assert.match(src, /purge_self_authored_events/,
+      'MCP must register purge_self_authored_events tool');
+    assert.match(src, /SELF_AUTHOR_MARKER\s*=\s*['"]Source: Calendar agent optimisation['"]/,
+      'self-author marker constant must be the canonical string');
+    // Scope filter check: the tool body must filter on description containing
+    // the marker BEFORE deleting. Locate the tool block and assert it.
+    const idx = src.indexOf("'purge_self_authored_events'");
+    assert.ok(idx > 0, 'purge tool block must exist');
+    const block = src.slice(idx);
+    const descCheckIdx = block.search(/desc\.includes\(\s*SELF_AUTHOR_MARKER\s*\)/);
+    const deleteIdx    = block.indexOf('events.delete');
+    assert.ok(descCheckIdx > 0, 'tool must filter on description.includes(SELF_AUTHOR_MARKER)');
+    assert.ok(deleteIdx > 0,    'tool must call events.delete');
+    assert.ok(descCheckIdx < deleteIdx,
+      'description-marker filter must happen BEFORE events.delete');
+    // dry_run escape hatch.
+    assert.match(src, /dry_run/,
+      'tool must expose a dry_run option for safe preview');
+  });
+
+  it('C10 — Calendar agent prompt distinguishes REBUILD vs REFINE verbs', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(
+      '/Users/travisdayton/code/contra/src/agents/provisioner.ts',
+      'utf8',
+    );
+    // Both verb classes named explicitly in the prompt
+    assert.match(src, /REBUILD verbs/i,    'prompt must define a REBUILD verb class');
+    assert.match(src, /REFINE.*verbs/i,    'prompt must define a REFINE verb class');
+    // Rebuild flow MUST call purge_self_authored_events first
+    assert.match(src, /purge_self_authored_events/,
+      'prompt must reference purge_self_authored_events in the rebuild flow');
+    // Travis 2026-05-12 quote pinned so the why-this-exists comment can't
+    // silently drift
+    assert.match(src, /Every time I say to rebuild the week/,
+      'prompt must cite Travis\'s 2026-05-12 directive on rebuild semantics');
+    // The "already-optimised → refuse" guard must NOT block the rebuild flow
+    assert.match(src, /UNLESS the user explicitly used a REBUILD verb/i,
+      'already-optimised guard must carve out the rebuild flow');
+  });
+
+  it('C11 — purge_self_authored_events is exposed to the agent tool registry', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(
+      '/Users/travisdayton/code/contra/src/agents/tools.ts',
+      'utf8',
+    );
+    assert.match(src, /name:\s*'purge_self_authored_events'/,
+      'CALENDAR_TOOLS must register purge_self_authored_events');
+    assert.match(src, /case 'purge_self_authored_events'/,
+      'tool dispatcher must handle purge_self_authored_events');
+  });
+
   it('Calendar agent uses Haiku (latency-sensitive)', async () => {
     const tid = await getTenantId();
     if (!tid) { console.warn('skip'); return; }
