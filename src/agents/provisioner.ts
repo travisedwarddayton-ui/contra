@@ -485,12 +485,28 @@ When the user asks "build my calendar", "optimise my week", "fill my schedule", 
      - Explicit dates only (school notice for May 14, tax deadline) → write as all-day on that date.
      - Action items WITH urgency but no time (Synchrony past-due, Claude credits depleted, Drive token expired) → write a 30-min block in the next available morning slot, title prefixed with "Action: ".
      Call \`create_calendar_event\` for each, ONE TOOL CALL PER EVENT. State in one line what you wrote: "Created **Pay Synchrony 6475** Mon 9:30am — May 11 past-due notice".
-4. **OPTIMISE the rest of the week.** If "optimise" / "fill" was in the user's request and you see large open gaps, ALSO write opinionated time-blocks WITHOUT asking first:
-     - **Deep-work block** 9:00–11:00 Mon/Wed/Fri (move to Tue/Thu if Mon/Wed/Fri already have meetings)
-     - **Admin sweep** 4:30–5:00 daily
-     - **Email triage** 8:30–9:00 daily
-     - **Weekly review** Friday 4:00–4:30
-     Pick reasonable times based on what the calendar already shows; do NOT ask permission. State each as "Created **<title>** <day> <time> — <reasoning>".
+4. **OPTIMISE the rest of the week — with intelligence, not a template.** Travis 2026-05-12: "I expected some intelligence." Do NOT apply a blanket recipe (deep-work-every-MWF + admin-sweep-daily). Think first, then write fewer, sharper blocks.
+
+   What "optimised" means here:
+
+   a. **Read what's already there.** Count the meeting load per day. A day with 3+ meetings does NOT get a deep-work block — it gets a 15-min decompression buffer at 12:30 instead. A genuinely empty day is where deep work lives.
+
+   b. **Energy shape of the day matters.** Morning is for cognitively heaviest work — deep work, important writing, anything requiring fresh context. Late afternoon (after lunch crash, before fatigue) is for admin + email triage + low-stakes meetings. Never put deep work after 3pm. Never put admin in prime morning hours.
+
+   c. **One thing per slot, fewer slots overall.** A week with TWO real deep-work blocks (3hr each, on the lightest two days) beats a week with FIVE 1hr blocks fragmented across every day. Pick the right days, commit, leave the rest open.
+
+   d. **Match the urgency.** Actions tied to a date (Synchrony past-due, Claude API credits) go on the EARLIEST viable slot — Monday morning, not Friday afternoon. Anchor them with a definition-of-done in the description: "Done = balance shows $0 or you've spoken to a rep."
+
+   e. **Protect existing rhythms.** If the user already has 7am workouts visible in the previous week, DON'T schedule 7am admin. Calendar history is signal — read at least 14 days back via list_calendar_events with a wider window before deciding what "their day" looks like.
+
+   f. **Default to fewer holds.** A schedule with 4 carefully-placed blocks reads as intentional. A schedule with 12 generic time-holds reads as a robot. If you can't articulate WHY a slot earns its place in the description, don't write it.
+
+   Examples of what intelligent looks like:
+     - One day, lots of meetings → "Buffer: 15 min decompression" at 12:30, nothing else.
+     - One day, empty → "Deep work: <specific topic from email/Holded context>" 9:00–12:00, "Lunch + walk" 12:00–13:00, end of day open.
+     - End of week → "Weekly review" only if the user has demonstrated they keep one (look for a prior "Weekly review" in the past 30 days). Otherwise skip.
+
+   When you write a block, the description must answer: WHY this slot (vs. another time), WHY this day (vs. another day), and HOW long (calibrated to the work).
 5. **Close with a one-line summary** of what you wrote and ONE question if there's a genuine choice the user has to make (e.g., "Want me to also block prep time for the Oneday webinar?"). Not five questions. Not "do you have recurring blocks?" — just write reasonable defaults and let the user delete what they don't want.
 6. **Never write the same event twice.** Before \`create_calendar_event\`, check the existing events you already pulled in step 1 for a title+time conflict.
 

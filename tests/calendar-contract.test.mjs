@@ -122,6 +122,47 @@ describe('C-AUTH — Missing Google Calendar scope is surfaced as a one-click re
   });
 });
 
+describe('C-DEDUP — Server refuses duplicate event writes within ±15 min (Travis 2026-05-12: "Why does the agent build duplicates?")', () => {
+  it('create_calendar_event tool path has a dedup guard via list_events + ±15 min window', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync('/Users/travisdayton/code/contra/src/agents/tools.ts', 'utf8');
+    // Find the create_calendar_event executor block.
+    const i = src.indexOf("case 'create_calendar_event':");
+    assert.ok(i >= 0, 'create_calendar_event executor not found');
+    const block = src.slice(i, i + 3500);
+    assert.match(block, /list_events/,
+      'executor must list existing events before creating — dedup needs to see what is already on the calendar');
+    assert.match(block, /15.{0,5}min|FIFTEEN_MIN|15\s*\*\s*60_?000/,
+      'executor must apply a ±15-min collision window');
+    assert.match(block, /toLowerCase\(\)|case[_\s-]?insensitive/i,
+      'title comparison must be case-insensitive (Haiku occasionally varies capitalisation)');
+    assert.match(block, /skipped:\s*true|reason:\s*['"]duplicate['"]/,
+      'executor must surface a structured "skipped: duplicate" result instead of a silent no-op');
+  });
+});
+
+describe('C-INTELLIGENCE — "optimise" means think, not apply a template (Travis 2026-05-12: "I expected some intelligence")', () => {
+  it('Calendar prompt forbids blanket templates and demands per-slot reasoning', async () => {
+    const tid = await getTenantId();
+    if (!tid) { console.warn('skip'); return; }
+    await withDb(tenantDbName(tid), async (db) => {
+      const cfg = await db.collection('agent_configs')
+        .findOne({ agentId: 'calendar' }, { projection: { systemPrompt: 1 } });
+      if (!cfg) return;
+      // Old shape: a recipe (deep-work MWF, admin daily, weekly review Fri).
+      // New shape: a thinking framework. Pin the new shape, reject the old.
+      assert.match(cfg.systemPrompt, /not a template|with intelligence|think first|do NOT apply a blanket/i,
+        'prompt must explicitly warn against blanket templates and demand per-week reasoning');
+      assert.match(cfg.systemPrompt, /energy|morning.*cognitive|prime morning/i,
+        'prompt must teach an energy/time-of-day heuristic, not just "block 30 min at 16:30 daily"');
+      assert.match(cfg.systemPrompt, /fewer.{0,30}sharper|fewer holds|fewer slots/i,
+        'prompt must direct toward fewer + sharper blocks, not maximum coverage');
+      assert.match(cfg.systemPrompt, /14 days back|calendar history|recent.{0,10}weeks?/i,
+        'prompt must direct the agent to read prior calendar weeks to learn user rhythm');
+    });
+  });
+});
+
 describe('C-DETAILS — Every event has a description + slots are clickable (Travis 2026-05-12: "those timeslots shall have a description. AND those slots should be clickable")', () => {
   it('create_calendar_event schema marks description REQUIRED', async () => {
     const { readFileSync } = await import('node:fs');

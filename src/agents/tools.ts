@@ -585,13 +585,67 @@ export async function executeTool(
     }
 
     case 'create_calendar_event': {
+      // Server-side dedup guard. Travis 2026-05-12: "Why does the agent
+      // build duplicates?" Haiku occasionally re-writes the same Mon
+      // 10am Deep Work block on consecutive optimise calls because the
+      // "Never write the same event twice" prompt rule isn't enforced
+      // by the model. Belt-and-braces: refuse a write if an event with
+      // the same (case-insensitive) summary already exists within ±15
+      // min of the requested start time on the same calendar day.
+      const summary = String(input.summary);
+      const startISO = String(input.start);
+      const startMs  = new Date(startISO).getTime();
+      if (Number.isFinite(startMs)) {
+        const dayStart = new Date(startMs); dayStart.setHours(0, 0, 0, 0);
+        const dayEnd   = new Date(startMs); dayEnd.setHours(23, 59, 59, 999);
+        try {
+          const existing: any = await callToolForTenant(tenantId as TenantId, GCAL_MCP_SERVER_NAME, 'list_events', {
+            calendarId: 'primary',
+            timeMin:    dayStart.toISOString(),
+            timeMax:    dayEnd.toISOString(),
+            limit:      50,
+          });
+          const items: any[] = (() => {
+            if (!existing || !Array.isArray(existing.content)) return [];
+            for (const part of existing.content) {
+              if (part?.type === 'text' && typeof part.text === 'string') {
+                try { const j = JSON.parse(part.text); if (Array.isArray(j)) return j; } catch { /* fall through */ }
+              }
+            }
+            return [];
+          })();
+          const FIFTEEN_MIN = 15 * 60_000;
+          const wanted = summary.trim().toLowerCase();
+          const dup = items.find((e: any) => {
+            const es = e?.start?.dateTime ?? e?.start?.date;
+            if (!es) return false;
+            const esMs = new Date(es).getTime();
+            if (!Number.isFinite(esMs)) return false;
+            return Math.abs(esMs - startMs) <= FIFTEEN_MIN
+              && String(e.summary ?? '').trim().toLowerCase() === wanted;
+          });
+          if (dup) {
+            return {
+              skipped: true,
+              reason:  'duplicate',
+              message: `Event "${summary}" already exists at ${new Date(dup.start.dateTime ?? dup.start.date).toISOString()} (within ±15min) — not creating a duplicate.`,
+              existing_id: dup.id,
+            };
+          }
+        } catch {
+          // Best-effort guard — if the dedup check fails, fall through
+          // to creating the event. We'd rather over-create than block
+          // legitimate writes on a transient list_events error.
+        }
+      }
+
       // Reuse the same wrapper the back-end sync graph uses — it refreshes
       // the OAuth token and validates the response shape.
       const created = await invokeCreateEvent(tenantId as TenantId, {
-        summary:     String(input.summary),
+        summary,
         description: input.description ? String(input.description) : undefined,
         location:    input.location    ? String(input.location)    : undefined,
-        start:       String(input.start),
+        start:       startISO,
         end:         String(input.end),
         timeZone:    input.time_zone ? String(input.time_zone) : undefined,
         attendees:   Array.isArray(input.attendees) ? input.attendees.map(String) : undefined,
