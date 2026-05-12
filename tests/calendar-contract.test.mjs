@@ -421,6 +421,48 @@ describe('C2-C5 — Calendar prompt is multi-source and write-on-confirmation', 
     });
   });
 
+  it('C7 — MCP create_event has a hard conflict-check gate', async () => {
+    // Travis caught overlapping 9am bars on Wed/Thu/Fri 2026-05-12.
+    // Root cause: create_event called events.insert without first
+    // listing the window. Fix is the server-side gate that returns
+    // isError + reason="conflict" when overlap exists. Pin it so it
+    // can't silently regress.
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(
+      '/Users/travisdayton/code/contra/src/mcp-servers/google-calendar/server.ts',
+      'utf8',
+    );
+    assert.match(src, /allow_conflict/,
+      'create_event must expose an allow_conflict escape hatch');
+    assert.match(src, /reason:\s*['"]conflict['"]/,
+      'create_event must return reason="conflict" structured error on overlap');
+    assert.match(src, /exStart\s*<\s*newEnd.*&&\s*exEnd\s*>\s*newStart|strict overlap/,
+      'create_event must compute strict (start, end) overlap (existing.start < new.end AND existing.end > new.start)');
+    // Within the create_event registration, the conflict-check (events.list)
+    // must come before the events.insert call — order matters.
+    const createBlockStart = src.indexOf("'create_event'");
+    assert.ok(createBlockStart > 0, 'create_event tool must be registered');
+    const createBlock = src.slice(createBlockStart);
+    const listIdx   = createBlock.indexOf('events.list');
+    const insertIdx = createBlock.indexOf('events.insert');
+    assert.ok(listIdx > 0,   'create_event block must contain events.list (conflict probe)');
+    assert.ok(insertIdx > 0, 'create_event block must contain events.insert (actual write)');
+    assert.ok(listIdx < insertIdx,
+      'events.list (conflict probe) must appear BEFORE events.insert (actual write)');
+  });
+
+  it('C8 — Calendar agent prompt covers overlap (not just title-dup)', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(
+      '/Users/travisdayton/code/contra/src/agents/provisioner.ts',
+      'utf8',
+    );
+    assert.match(src, /overlap.*regardless of title|regardless of title.*overlap/i,
+      'prompt must explicitly cover overlap regardless of title (Travis 2026-05-12 regression)');
+    assert.match(src, /reason:\s*"conflict"|reason:\s*['"]conflict['"]/,
+      'prompt must instruct the agent on the reason="conflict" recovery path');
+  });
+
   it('Calendar agent uses Haiku (latency-sensitive)', async () => {
     const tid = await getTenantId();
     if (!tid) { console.warn('skip'); return; }

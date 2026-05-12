@@ -163,30 +163,118 @@ server.registerTool(
 );
 
 // ---- create_event ---------------------------------------------------------
+//
+// HARD CONFLICT-CHECK GATE (Travis 2026-05-12).
+//
+// Earlier versions of this tool called events.insert directly. The agent
+// could (and did) place "Deep work 9:00-11:00" on top of an existing 9:30
+// meeting because nothing on the server side stopped it. Travis caught
+// the regression with a screenshot showing overlapping 9am slots across
+// Wed/Thu/Fri.
+//
+// New contract: every create_event call first lists existing events in
+// the [start, end] window. If ANY event overlaps (existing.start < new.end
+// AND existing.end > new.start), the insert is REFUSED with isError:true
+// and a structured payload listing the conflicting events. The agent must
+// then either pick a different slot or skip the action — it cannot
+// stomp on an existing booking.
+//
+// `allow_conflict: true` is the explicit escape hatch when the agent
+// legitimately needs to double-book (multi-track day, optional attendee,
+// etc). Default is false. The flag is logged so we can audit forced
+// overlaps later.
 
 server.registerTool(
   'create_event',
   {
-    title: 'Create a Google Calendar event',
+    title: 'Create a Google Calendar event (conflict-checked)',
     description:
       'Create a new event on a calendar. Requires the calendar.events scope ' +
       '(read-only tokens will get a 403). Pass start/end as ISO 8601 with ' +
-      'timezone offset, or date-only for all-day events.',
+      'timezone offset, or date-only for all-day events. ' +
+      'IMPORTANT: by default this tool REFUSES to create an event that ' +
+      'overlaps any existing event in the window. If the response is ' +
+      'isError with reason="conflict", pick a different time slot (the ' +
+      'response includes the conflicting events). Pass allow_conflict=true ' +
+      'ONLY when the user explicitly wants a double-booking.',
     inputSchema: {
-      calendarId:  z.string().optional().describe('Calendar id. Default: "primary".'),
-      summary:     z.string().min(1).describe('Event title.'),
-      description: z.string().optional(),
-      location:    z.string().optional(),
-      start:       z.string().describe('ISO 8601 start. e.g. "2026-05-08T10:00:00+02:00".'),
-      end:         z.string().describe('ISO 8601 end. e.g. "2026-05-08T11:00:00+02:00".'),
-      timeZone:    z.string().optional().describe('IANA tz; default: account default.'),
-      attendees:   z.array(z.string().email()).optional().describe('Invitee emails.'),
+      calendarId:     z.string().optional().describe('Calendar id. Default: "primary".'),
+      summary:        z.string().min(1).describe('Event title.'),
+      description:    z.string().optional(),
+      location:       z.string().optional(),
+      start:          z.string().describe('ISO 8601 start. e.g. "2026-05-08T10:00:00+02:00".'),
+      end:            z.string().describe('ISO 8601 end. e.g. "2026-05-08T11:00:00+02:00".'),
+      timeZone:       z.string().optional().describe('IANA tz; default: account default.'),
+      attendees:      z.array(z.string().email()).optional().describe('Invitee emails.'),
+      allow_conflict: z.boolean().optional().describe('Force-allow overlap with existing events. Default false — overlap is refused.'),
     },
   },
-  async ({ calendarId, summary, description, location, start, end, timeZone, attendees }) => {
-    const cal = calClient();
+  async ({ calendarId, summary, description, location, start, end, timeZone, attendees, allow_conflict }) => {
+    const cal     = calClient();
+    const calId   = calendarId ?? 'primary';
+    const newStart = new Date(start);
+    const newEnd   = new Date(end);
+    if (!Number.isFinite(newStart.getTime()) || !Number.isFinite(newEnd.getTime())) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ reason: 'invalid_range', message: `bad start/end ISO: start=${start} end=${end}` }) }],
+      };
+    }
+    if (newEnd.getTime() <= newStart.getTime()) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: JSON.stringify({ reason: 'invalid_range', message: 'end must be after start' }) }],
+      };
+    }
+
+    // ── Conflict-check gate ───────────────────────────────────────────────
+    if (!allow_conflict) {
+      // Pad the lookup window by 1ms on each side; Google's timeMin/Max
+      // are inclusive but we want strictly overlapping events. We do the
+      // strict overlap check ourselves on the response.
+      const probe = await cal.events.list({
+        calendarId:   calId,
+        timeMin:      newStart.toISOString(),
+        timeMax:      newEnd.toISOString(),
+        singleEvents: true,
+        orderBy:      'startTime',
+        maxResults:   50,
+      });
+      const conflicts = (probe.data.items ?? []).filter((e) => {
+        if (e.status === 'cancelled') return false;          // dismissed events don't count
+        const exStartIso = e.start?.dateTime ?? e.start?.date;
+        const exEndIso   = e.end?.dateTime   ?? e.end?.date;
+        if (!exStartIso || !exEndIso) return false;
+        const exStart = new Date(exStartIso).getTime();
+        const exEnd   = new Date(exEndIso).getTime();
+        // Strict overlap: shared(start, end) length > 0.
+        return exStart < newEnd.getTime() && exEnd > newStart.getTime();
+      });
+      if (conflicts.length > 0) {
+        return {
+          isError: true,
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              reason:   'conflict',
+              message:  `Refusing to create "${summary}" — ${conflicts.length} existing event(s) overlap [${start} → ${end}]. Pick a different slot or pass allow_conflict=true.`,
+              requested: { summary, start, end },
+              conflicts: conflicts.map((c) => ({
+                id:      c.id,
+                summary: c.summary ?? '',
+                start:   c.start?.dateTime ?? c.start?.date ?? null,
+                end:     c.end?.dateTime   ?? c.end?.date   ?? null,
+              })),
+            }),
+          }],
+        };
+      }
+    } else {
+      process.stderr.write(`[mcp-google-calendar] allow_conflict=true accepted for "${summary}" ${start} → ${end}\n`);
+    }
+
     const r = await cal.events.insert({
-      calendarId: calendarId ?? 'primary',
+      calendarId: calId,
       requestBody: {
         summary,
         description,
