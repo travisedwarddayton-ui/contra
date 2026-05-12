@@ -251,17 +251,31 @@ async function loadCalendarWeek() {
   try {
     data = await apiFetch(`/api/agents/calendar/events?from=${encodeURIComponent(calWeekStart.toISOString())}&to=${encodeURIComponent(weekEnd.toISOString())}`);
   } catch (err) {
-    if (err.status === 409 && err.body?.error === 'calendar_not_registered') {
+    // Two not-usable states: (a) Calendar MCP not registered yet, (b)
+    // token lacks Calendar scope. Both surface the same banner; the
+    // Reconnect button hits the /auth endpoint which returns the
+    // Google OAuth URL we redirect to. Travis 2026-05-12 — token had
+    // Gmail+Drive scope but no Calendar scope, so every list_events
+    // returned "Invalid Credentials" until the user re-granted.
+    const isNotRegistered = err.status === 409 && err.body?.error === 'calendar_not_registered';
+    const isNotAuthorized = err.status === 403 && err.body?.error === 'calendar_not_authorized';
+    if (isNotRegistered || isNotAuthorized) {
+      const title   = isNotAuthorized ? 'Google Calendar permission needed' : 'Calendar not connected';
       grid.innerHTML = `
         <div class="calview-empty">
           <div style="font-size:36px;margin-bottom:8px">📅</div>
-          <div style="font-weight:600;margin-bottom:6px">Calendar not connected</div>
-          <div style="font-size:13px;color:#666;max-width:340px;line-height:1.5;margin-bottom:14px">${esc(err.body.message)}</div>
-          <button class="btn btn-primary btn-sm" id="cal-reconnect-btn">Reconnect Calendar</button>
+          <div style="font-weight:600;margin-bottom:6px">${esc(title)}</div>
+          <div style="font-size:13px;color:#666;max-width:380px;line-height:1.5;margin-bottom:14px">${esc(err.body.message)}</div>
+          <button class="btn btn-primary btn-sm" id="cal-reconnect-btn">Reconnect Google Calendar</button>
         </div>`;
       document.getElementById('cal-reconnect-btn').addEventListener('click', async () => {
-        try { await apiFetch(err.body.reconnectPath, { method: 'POST' }); loadCalendarWeek(); }
-        catch (e) { alert('Reconnect failed: ' + e.message); }
+        try {
+          // GET the OAuth URL, then redirect the browser. The /auth
+          // endpoint returns { authUrl } for OAuth integrations.
+          const resp = await apiFetch(err.body.reconnectPath);
+          if (resp?.authUrl) { window.location.href = resp.authUrl; }
+          else { alert('Reconnect failed: no auth URL returned'); }
+        } catch (e) { alert('Reconnect failed: ' + e.message); }
       });
       return;
     }

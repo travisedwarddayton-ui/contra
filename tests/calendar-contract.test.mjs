@@ -34,6 +34,34 @@ import { getToolsForIntegrations } from '../src/agents/tools.ts';
 // tenant in-memory and read provisionAgents's output. Skipping that and
 // testing the tool surface + prompt-builder directly via a re-export.
 
+describe('C-AUTH — Missing Google Calendar scope is surfaced as a one-click reconnect', () => {
+  // Travis 2026-05-12: OAuth granted Gmail+Drive scope but not Calendar.
+  // Every list_calendar_events call returned "Invalid Credentials" and
+  // the agent (correctly) reported it, but the user had no clear way
+  // to fix it. Now /api/agents/calendar/events catches the auth error
+  // and returns a structured 403 the UI can render as a Reconnect
+  // button that triggers the OAuth scope-upgrade flow.
+  it('calendar-view.ts detects "Invalid Credentials" and returns calendar_not_authorized', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync('/Users/travisdayton/code/contra/src/server/calendar-view.ts', 'utf8');
+    assert.match(src, /calendar_not_authorized/,
+      'calendar-view.ts must return the calendar_not_authorized error code on scope mismatch');
+    assert.match(src, /invalid[_ ]credentials|insufficient[_ ]scope/i,
+      'must specifically detect the Google "Invalid Credentials" / insufficient_scope error shape');
+    assert.match(src, /\/api\/integrations\/google_calendar\/auth/,
+      'reconnectPath must hit /auth (returns OAuth URL), NOT /connect (which only calls invokeConnect without re-OAuth)');
+  });
+
+  it('app.js handles 403 calendar_not_authorized + redirects to OAuth URL on click', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync('/Users/travisdayton/code/contra/public/app.js', 'utf8');
+    assert.match(src, /calendar_not_authorized/,
+      'app.js must handle the 403 calendar_not_authorized response');
+    assert.match(src, /window\.location\.href\s*=\s*resp\.authUrl|location\.href\s*=\s*resp\.authUrl/,
+      'app.js Reconnect handler must redirect to the OAuth authUrl, not POST');
+  });
+});
+
 describe('C0 — Agent loop fires calendar-changed SSE event on write', () => {
   // Travis 2026-05-12: "the agent shall update the actual calendar
   // widget! not just respond with dates via chat". The mechanism is an

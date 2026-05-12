@@ -182,12 +182,25 @@ export function attachCalendarViewRoutes(app: Express): void {
       const events = await fetchEvents(tenantId, fromIso, toIso);
       return res.json({ events, from: fromIso, to: toIso });
     } catch (err: any) {
+      const msg = String(err?.message ?? '');
       // Calendar not connected → mcporter doesn't have google_calendar.
-      if (err?.code === 'ENOENT' || /not configured|not connected/i.test(String(err?.message))) {
+      if (err?.code === 'ENOENT' || /not configured|not connected/i.test(msg)) {
         return res.status(409).json({
           error:   'calendar_not_registered',
           message: 'Google Calendar isn\'t registered for this tenant.',
-          reconnectPath: '/api/integrations/google_calendar/connect',
+          reconnectPath: '/api/integrations/google_calendar/auth',
+        });
+      }
+      // Token lacks Calendar scope (Travis 2026-05-12 — the integration
+      // was "connected" in the catalog but OAuth was Gmail-only, so
+      // every Calendar API call returns "Invalid Credentials"). Surface
+      // a distinct code so the UI can show a one-click scope-upgrade
+      // affordance.
+      if (/invalid[_ ]credentials|insufficient[_ ]scope|unauthorized|401/i.test(msg)) {
+        return res.status(403).json({
+          error:   'calendar_not_authorized',
+          message: 'Google rejected the Calendar API call — your account is missing the Calendar permission. Click Reconnect to grant it.',
+          reconnectPath: '/api/integrations/google_calendar/auth',
         });
       }
       return res.status(500).json({ error: err?.message ?? 'Failed to fetch events' });
