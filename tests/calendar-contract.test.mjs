@@ -230,21 +230,23 @@ describe('C2-C5 — Calendar prompt is multi-source and write-on-confirmation', 
     });
   });
 
-  it('autoBrief auto-writes high-confidence items (Travis 2026-05-12: "agent shall update the actual calendar widget")', async () => {
+  it('autoBrief is action-first: writes events without asking + optimises empty hours (Travis 2026-05-12: "it is responding in text not actually building the freaking calendar")', async () => {
     const tid = await getTenantId();
     if (!tid) { console.warn('skip'); return; }
     await withDb(tenantDbName(tid), async (db) => {
       const cfg = await db.collection('agent_configs')
-        .findOne({ agentId: 'calendar' }, { projection: { autoBrief: 1 } });
+        .findOne({ agentId: 'calendar' }, { projection: { autoBrief: 1, systemPrompt: 1 } });
       if (!cfg) return;
-      // The autoBrief MUST direct the agent to call create_calendar_event
-      // (or "write" / "add") on explicit-date items — NOT just propose them.
-      // Earlier shape said "Do NOT write anything yet" which left the user
-      // staring at an empty grid while the agent listed items in chat.
-      assert.match(cfg.autoBrief, /create_calendar_event|write it|just write|just add|do not ask first/i,
-        `autoBrief must direct the agent to actually write events — got: "${cfg.autoBrief}"`);
-      assert.ok(!/do not write anything yet/i.test(cfg.autoBrief),
-        'autoBrief still has the old "do not write anything yet" — agent will keep dumping prose without touching the calendar');
+      // autoBrief must direct the agent to act, not ask.
+      assert.match(cfg.autoBrief, /create_calendar_event/,
+        `autoBrief must call out create_calendar_event by name — got: "${cfg.autoBrief}"`);
+      assert.match(cfg.autoBrief, /do not ask first|without asking|optimise/i,
+        'autoBrief must contain "do not ask first" / "without asking" / "optimise" language');
+      assert.ok(!/do not write anything yet|propose.*ask if/i.test(cfg.autoBrief),
+        'autoBrief must NOT defer to user-confirmation on the auto-build path');
+      // systemPrompt must contain the "WRITE FIRST, ASK LAST" rule.
+      assert.match(cfg.systemPrompt, /write first|writing them|action.{0,30}ask|failed reply/i,
+        'systemPrompt must contain a "write first / ask last / failed reply" framing — agent has been defaulting to chat-without-writes');
     });
   });
 
