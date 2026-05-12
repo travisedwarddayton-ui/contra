@@ -122,6 +122,36 @@ describe('C-AUTH — Missing Google Calendar scope is surfaced as a one-click re
   });
 });
 
+describe('C-AGENT-DEDUP — The AGENT itself must refuse duplicates, not lean on the server guard (Travis 2026-05-12: "if there is intelligence, why have duplication at all")', () => {
+  it('prompt requires the agent to hold a state-of-the-week set BEFORE writing', async () => {
+    const tid = await getTenantId();
+    if (!tid) { console.warn('skip'); return; }
+    await withDb(tenantDbName(tid), async (db) => {
+      const cfg = await db.collection('agent_configs')
+        .findOne({ agentId: 'calendar' }, { projection: { systemPrompt: 1 } });
+      if (!cfg) return;
+      assert.match(cfg.systemPrompt, /state.{0,20}week|set of.{0,40}title|already optimised/i,
+        'prompt must direct the agent to hold a state-of-the-week set + recognise prior optimisation');
+      assert.match(cfg.systemPrompt, /server.{0,40}dedup|guard.{0,40}firing means|guard.{0,40}safety net/i,
+        'prompt must frame the server guard as a safety net, NOT a primary mechanism — the agent is responsible for not duplicating');
+      assert.match(cfg.systemPrompt, /already optimised|refine|already laid out/i,
+        'prompt must teach the agent to detect prior optimisation and switch to REFINE mode (zero new writes)');
+    });
+  });
+
+  it('prompt sets an explicit per-turn budget on NEW events', async () => {
+    const tid = await getTenantId();
+    if (!tid) { console.warn('skip'); return; }
+    await withDb(tenantDbName(tid), async (db) => {
+      const cfg = await db.collection('agent_configs')
+        .findOne({ agentId: 'calendar' }, { projection: { systemPrompt: 1 } });
+      if (!cfg) return;
+      assert.match(cfg.systemPrompt, /budget|≤\s*\d+\s*(NEW\s*)?events|soft target/i,
+        'prompt must set a soft cap on new events per turn — unbounded writes are how duplicates accrue across multiple optimise calls');
+    });
+  });
+});
+
 describe('C-DEDUP — Server refuses duplicate event writes within ±15 min (Travis 2026-05-12: "Why does the agent build duplicates?")', () => {
   it('create_calendar_event tool path has a dedup guard via list_events + ±15 min window', async () => {
     const { readFileSync } = await import('node:fs');
