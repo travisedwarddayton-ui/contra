@@ -41,15 +41,29 @@ describe('C-AUTH — Missing Google Calendar scope is surfaced as a one-click re
   // to fix it. Now /api/agents/calendar/events catches the auth error
   // and returns a structured 403 the UI can render as a Reconnect
   // button that triggers the OAuth scope-upgrade flow.
-  it('calendar-view.ts detects "Invalid Credentials" and returns calendar_not_authorized', async () => {
+  it('fetchEvents throws on isError MCP responses (Travis 2026-05-12 — wrapped errors were silently → empty grid)', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync('/Users/travisdayton/code/contra/src/server/calendar-view.ts', 'utf8');
+    assert.match(src, /isError\s*===\s*true|isError\s*===\s*Boolean|\.isError\b/,
+      'fetchEvents must inspect raw.isError before treating the result as data — MCP wraps tool errors instead of throwing');
+  });
+
+  it('calendar-view.ts detects every Google auth-shaped error → calendar_not_authorized', async () => {
     const { readFileSync } = await import('node:fs');
     const src = readFileSync('/Users/travisdayton/code/contra/src/server/calendar-view.ts', 'utf8');
     assert.match(src, /calendar_not_authorized/,
-      'calendar-view.ts must return the calendar_not_authorized error code on scope mismatch');
-    assert.match(src, /invalid[_ ]credentials|insufficient[_ ]scope/i,
-      'must specifically detect the Google "Invalid Credentials" / insufficient_scope error shape');
+      'must return the calendar_not_authorized error code on scope mismatch');
+    // Catch the keywords across ALL Google auth-failure phrasings — the
+    // earlier narrow matcher missed "Request had insufficient
+    // authentication scopes" (the actual 403 message Google emits) and
+    // showed empty grid + chat hallucination instead of Reconnect.
+    assert.ok(src.includes('credentials'),       'must check for "credentials" (401 path)');
+    assert.ok(src.includes('insufficient'),      'must check for "insufficient" (403 scope path)');
+    assert.ok(src.includes('permission'),        'must check for "permission" (PERMISSION_DENIED path)');
+    assert.ok(/httpStatus\s*===\s*401|httpStatus\s*===\s*403/.test(src),
+      'must branch on HTTP 401/403 explicitly (not just on message text)');
     assert.match(src, /\/api\/integrations\/google_calendar\/auth/,
-      'reconnectPath must hit /auth (returns OAuth URL), NOT /connect (which only calls invokeConnect without re-OAuth)');
+      'reconnectPath must hit /auth (returns OAuth URL), NOT /connect');
   });
 
   it('app.js handles 403 calendar_not_authorized + redirects to OAuth URL on click', async () => {

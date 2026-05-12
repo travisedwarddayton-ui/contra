@@ -82,6 +82,18 @@ async function fetchEvents(tenantId: TenantId, fromIso: string, toIso: string): 
     timeMax:    toIso,
     limit:      MAX_EVENTS_INLINED,
   });
+  // MCP error convention: `{ isError: true, content: [{ type: 'text', text: 'Tool error: ...' }] }`.
+  // callToolForTenant does NOT throw for tool-reported errors — it
+  // returns the wrapped error. If we don't check `isError` here, the
+  // route handler treats a scope-mismatch (Google 403 "Request had
+  // insufficient authentication scopes") as "0 events" and the user
+  // sees an empty grid with no Reconnect banner. Travis 2026-05-12.
+  if (raw && (raw as any).isError === true) {
+    const text = Array.isArray((raw as any).content)
+      ? (raw as any).content.map((p: any) => p?.text).filter(Boolean).join('\n')
+      : 'tool reported error';
+    throw new Error(text);
+  }
   const items = unwrapMcpJson<any[]>(raw) ?? [];
   return items.map((e) => normalizeEvent(e)).filter((x): x is NormalizedEvent => x !== null);
 }
@@ -182,21 +194,42 @@ export function attachCalendarViewRoutes(app: Express): void {
       const events = await fetchEvents(tenantId, fromIso, toIso);
       return res.json({ events, from: fromIso, to: toIso });
     } catch (err: any) {
-      const msg = String(err?.message ?? '');
-      // Calendar not connected → mcporter doesn't have google_calendar.
-      if (err?.code === 'ENOENT' || /not configured|not connected/i.test(msg)) {
+      // Detailed error log to make scope-mismatch easy to diagnose next
+      // time. Travis 2026-05-12: the previous regex missed Google's
+      // actual phrasing ("Request had insufficient authentication
+      // scopes") because it only checked "insufficient_scope" / single-
+      // word variants. Logging the raw shape so we can broaden the
+      // matcher if Google ever reshapes the message again.
+      const msg     = String(err?.message ?? '');
+      const errBody = JSON.stringify(err?.data ?? err?.response?.data ?? err?.cause ?? null);
+      const httpStatus = err?.status ?? err?.code;
+      console.warn(`[api/agents/calendar/events] tool error — status=${httpStatus} msg="${msg.slice(0, 200)}" body=${errBody.slice(0, 200)}`);
+
+      // Calendar MCP not registered (mcporter doesn't have an entry).
+      if (err?.code === 'ENOENT' || /not configured|not connected|mcp.*not.*found|unknown server/i.test(msg)) {
         return res.status(409).json({
           error:   'calendar_not_registered',
           message: 'Google Calendar isn\'t registered for this tenant.',
           reconnectPath: '/api/integrations/google_calendar/auth',
         });
       }
-      // Token lacks Calendar scope (Travis 2026-05-12 — the integration
-      // was "connected" in the catalog but OAuth was Gmail-only, so
-      // every Calendar API call returns "Invalid Credentials"). Surface
-      // a distinct code so the UI can show a one-click scope-upgrade
-      // affordance.
-      if (/invalid[_ ]credentials|insufficient[_ ]scope|unauthorized|401/i.test(msg)) {
+      // Auth / scope failure from Google. Match every variant Google
+      // emits across the API: 401 Invalid Credentials (token bad) AND
+      // 403 PERMISSION_DENIED / insufficientPermissions /
+      // ACCESS_TOKEN_SCOPE_INSUFFICIENT / "Request had insufficient
+      // authentication scopes" (token good but missing Calendar scope).
+      // Catching both lands the same Reconnect UX — the OAuth scope-
+      // upgrade flow re-grants whatever is missing.
+      const isAuthShaped =
+        httpStatus === 401 || httpStatus === 403 ||
+        /\b401\b|\b403\b/.test(msg) ||
+        /invalid[_\s-]?credentials/i.test(msg) ||
+        /insufficient[_\s-]?(authentication\s+)?scopes?/i.test(msg) ||
+        /insufficient\s*permissions?/i.test(msg) ||
+        /access[_\s-]?token[_\s-]?scope[_\s-]?insufficient/i.test(msg + errBody) ||
+        /permission[_\s-]?denied/i.test(msg) ||
+        /unauthor(?:ised|ized)/i.test(msg);
+      if (isAuthShaped) {
         return res.status(403).json({
           error:   'calendar_not_authorized',
           message: 'Google rejected the Calendar API call — your account is missing the Calendar permission. Click Reconnect to grant it.',
