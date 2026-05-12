@@ -221,6 +221,53 @@ const CALENDAR_TOOLS: Tool[] = [
     },
   },
   {
+    name: 'plan_week',
+    description:
+      'BUILD THE DAG. Run the week-engineering planner over the user\'s open commitments, action items, ' +
+      'invoices with due dates, recurring patterns, and existing calendar events. Produces a structured ' +
+      'WeekPlan (objectives → blocks → dependencies + per-block rationale) that has been programmatically ' +
+      'validated (no cycles, no overlap with real meetings, working-hours, deadline-respect, ≥ 20-char ' +
+      'rationale per block). Does NOT write to Google Calendar — you call apply_week_plan(planId) for that. ' +
+      'Use this as step 1 of every REBUILD flow. Returns the plan + planId. The plan is also persisted to ' +
+      'Mongo so get_week_plan can retrieve it later.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        week_start: { type: 'string', description: 'ISO 8601 — Monday 00:00 of the target week in the user\'s timezone.' },
+        week_end:   { type: 'string', description: 'ISO 8601 — Monday 00:00 of the FOLLOWING week (exclusive end).' },
+      },
+      required: ['week_start', 'week_end'],
+    },
+  },
+  {
+    name: 'get_week_plan',
+    description:
+      'Fetch the latest persisted WeekPlan for a given week start. Use this when the user asks "show me the ' +
+      'plan" or "what was your reasoning?" without re-running the planner. Returns the same shape as plan_week.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        week_start: { type: 'string', description: 'ISO 8601 — Monday 00:00 of the target week.' },
+      },
+      required: ['week_start'],
+    },
+  },
+  {
+    name: 'apply_week_plan',
+    description:
+      'WRITE the DAG to Google Calendar. Given a planId returned by plan_week, creates one calendar event ' +
+      'per block via the conflict-checked create_event tool. Per-block status flips to "written" (success), ' +
+      '"conflicted" (gate refused — usually means a real event landed in that slot since the plan was built), ' +
+      'or "failed" (other error). Idempotent — already-written blocks are skipped. Returns per-block outcomes.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        plan_id: { type: 'string', description: 'planId returned by a previous plan_week call.' },
+      },
+      required: ['plan_id'],
+    },
+  },
+  {
     name: 'purge_self_authored_events',
     description:
       'DESTRUCTIVE — bounded scope. Delete every event in [time_min, time_max] whose ' +
@@ -684,6 +731,50 @@ export async function executeTool(
       if (input.end)         args.end         = input.end;
       const raw = await callToolForTenant(tenantId as TenantId, GCAL_MCP_SERVER_NAME, 'update_event', args);
       return raw;
+    }
+
+    case 'plan_week': {
+      // The DAG-engineering call. Lives outside MCP because it reads
+      // from per-tenant Mongo (commitments, action_items, transactions)
+      // — the stdio MCP server has no DB creds.
+      const { planWeek } = await import('./calendar/plan-week.js');
+      const r = await planWeek({
+        tenantId:     tenantId as TenantId,
+        weekStartISO: String(input.week_start),
+        weekEndISO:   String(input.week_end),
+      });
+      if (r.outcome !== 'planned' || !r.plan) {
+        return { error: true, outcome: r.outcome, reason: r.reason ?? '', validation_errors: r.errors ?? [] };
+      }
+      return {
+        planId:        r.plan.planId,
+        weekStartISO:  r.plan.weekStartISO,
+        objectives:    r.plan.objectives,
+        blocks:        r.plan.blocks,
+        dependencies:  r.plan.dependencies,
+        rationale:     r.plan.rationale,
+        signalsConsidered: r.plan.signalsConsidered,
+        signalsDropped:    r.plan.signalsDropped,
+      };
+    }
+
+    case 'get_week_plan': {
+      const { getTenantDb } = await import('../core/db/mongo.js');
+      const db = await getTenantDb(tenantId as TenantId);
+      const doc = await db.collection('week_plans')
+        .find({ weekStartISO: String(input.week_start), status: { $ne: 'superseded' } })
+        .sort({ builtAt: -1 })
+        .limit(1)
+        .next();
+      if (!doc) return { error: true, reason: 'no plan stored for that week' };
+      // Drop _id for the agent — internal only.
+      const { _id: _drop, ...rest } = doc as any;
+      return rest;
+    }
+
+    case 'apply_week_plan': {
+      const { invokeApplyWeekPlan } = await import('./google-calendar/graph.js');
+      return await invokeApplyWeekPlan(tenantId as TenantId, String(input.plan_id));
     }
 
     case 'purge_self_authored_events': {

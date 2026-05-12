@@ -527,6 +527,157 @@ describe('C2-C5 — Calendar prompt is multi-source and write-on-confirmation', 
       'tool dispatcher must handle purge_self_authored_events');
   });
 
+  it('C12 — WeekPlan canonical types + entity + constants are exported', async () => {
+    const mod = await import('../src/core/canonical/week-plan.ts');
+    assert.equal(typeof mod.WEEK_PLAN_MAX_BLOCKS, 'number');
+    assert.equal(typeof mod.WEEK_PLAN_MIN_BLOCK_RATIONALE_CHARS, 'number');
+    assert.ok(mod.WEEK_PLAN_MAX_BLOCKS >= 6,
+      'max blocks must be at least 6 (Travis 2026-05-12: "4 carefully-placed blocks reads as intentional", upper bound is the planner ceiling)');
+    // schema entity
+    const { ENTITIES } = await import('../src/core/db/schema.ts');
+    const wp = ENTITIES.find((e) => e.name === 'WeekPlan');
+    assert.ok(wp, 'WeekPlan must be in ENTITIES');
+    assert.equal(wp.graphLabel, 'WeekPlan');
+    assert.equal(wp.mongoCollection, 'week_plans');
+    const fields = (wp.mongoIndexes ?? []).map((i) => JSON.stringify(i.fields));
+    assert.ok(fields.some((f) => /weekStartISO.*builtAt|builtAt.*weekStartISO/.test(f)),
+      'week_plans must index (weekStartISO, builtAt) for "latest plan for this week"');
+  });
+
+  it('C13 — Planner module: forced tool_choice + Opus + propose_week_plan schema', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(
+      '/Users/travisdayton/code/contra/src/agents/calendar/plan-week.ts',
+      'utf8',
+    );
+    assert.match(src, /claude-opus-4-7/,
+      'planner must use claude-opus-4-7 — Travis-confirmed model for multi-constraint reasoning');
+    assert.match(src, /tool_choice:\s*\{\s*type:\s*['"]tool['"]/,
+      'planner must use forced tool_choice for structured output');
+    assert.match(src, /propose_week_plan/,
+      'tool name must be propose_week_plan');
+    // Planner exports
+    const mod = await import('../src/agents/calendar/plan-week.ts');
+    assert.equal(typeof mod.planWeek, 'function');
+    assert.equal(typeof mod.validateProposedPlan, 'function');
+  });
+
+  it('C14 — Validator rejects cycles, deadline violations, real-event overlap, missing rationale', async () => {
+    const { validateProposedPlan } = await import('../src/agents/calendar/plan-week.ts');
+
+    // Plan with a clean block that passes — baseline.
+    const baseObj = { objectiveId: 'obj_1', title: 'X', source: 'manual', sourceRefs: [], deadlineISO: '2026-05-20T00:00:00Z', estimatedHours: 2, importance: 4, rationale: 'why' };
+    const cleanBlock = {
+      blockId: 'blk_1', objectiveId: 'obj_1', title: 'Deep work',
+      startISO: '2026-05-13T09:00:00+02:00', endISO: '2026-05-13T11:00:00+02:00',
+      description: 'do the work\n\nSource: WeekPlan x/blk_1',
+      dependsOn: [],
+      rationale: 'Wed morning is the only fresh-context block before two meeting days.',
+    };
+    const ok = validateProposedPlan({
+      proposed: { objectives: [baseObj], blocks: [cleanBlock], dependencies: [], rationale: '', signalsDropped: [] },
+      existingEvents: [],
+    });
+    assert.equal(ok.ok, true, 'baseline clean plan must validate: ' + JSON.stringify(ok.errors));
+
+    // Rationale too short.
+    const shortRationale = validateProposedPlan({
+      proposed: { objectives: [baseObj], blocks: [{ ...cleanBlock, rationale: 'short' }], dependencies: [], rationale: '', signalsDropped: [] },
+      existingEvents: [],
+    });
+    assert.equal(shortRationale.ok, false);
+    assert.ok(shortRationale.errors.some(e => e.code === 'rationale_too_short'));
+
+    // Overlap with REAL meeting (isSelfAuthored=false).
+    const overlap = validateProposedPlan({
+      proposed: { objectives: [baseObj], blocks: [cleanBlock], dependencies: [], rationale: '', signalsDropped: [] },
+      existingEvents: [{ eventId: 'real', title: 'Customer call', startISO: '2026-05-13T10:00:00+02:00', endISO: '2026-05-13T10:30:00+02:00', isSelfAuthored: false }],
+    });
+    assert.equal(overlap.ok, false);
+    assert.ok(overlap.errors.some(e => e.code === 'overlap_real'),
+      'must reject overlap with non-self-authored event');
+
+    // Self-authored overlap is OK (those are eligible for replacement).
+    const selfOk = validateProposedPlan({
+      proposed: { objectives: [baseObj], blocks: [cleanBlock], dependencies: [], rationale: '', signalsDropped: [] },
+      existingEvents: [{ eventId: 'self', title: 'Prior Deep work', startISO: '2026-05-13T10:00:00+02:00', endISO: '2026-05-13T10:30:00+02:00', isSelfAuthored: true }],
+    });
+    assert.equal(selfOk.ok, true, 'self-authored overlap must NOT block (eligible for replacement)');
+
+    // Deadline violation
+    const overdue = validateProposedPlan({
+      proposed: { objectives: [{ ...baseObj, deadlineISO: '2026-05-13T08:00:00Z' }], blocks: [cleanBlock], dependencies: [], rationale: '', signalsDropped: [] },
+      existingEvents: [],
+    });
+    assert.ok(overdue.errors.some(e => e.code === 'deadline_violation'),
+      'must reject block ending after objective deadline');
+
+    // Cycle detection: A → B → A
+    const cycle = validateProposedPlan({
+      proposed: {
+        objectives: [baseObj],
+        blocks: [
+          { ...cleanBlock, blockId: 'a', startISO: '2026-05-13T09:00:00+02:00', endISO: '2026-05-13T10:00:00+02:00', dependsOn: ['b'] },
+          { ...cleanBlock, blockId: 'b', startISO: '2026-05-13T11:00:00+02:00', endISO: '2026-05-13T12:00:00+02:00', dependsOn: ['a'] },
+        ],
+        dependencies: [],
+        rationale: '',
+        signalsDropped: [],
+      },
+      existingEvents: [],
+    });
+    assert.ok(cycle.errors.some(e => e.code === 'cycle'),
+      'cycle detector must reject A→B→A');
+
+    // Dep-order violation: B depends on A but B starts before A ends
+    const depOrder = validateProposedPlan({
+      proposed: {
+        objectives: [baseObj],
+        blocks: [
+          { ...cleanBlock, blockId: 'a', startISO: '2026-05-13T11:00:00+02:00', endISO: '2026-05-13T12:00:00+02:00', dependsOn: [] },
+          { ...cleanBlock, blockId: 'b', startISO: '2026-05-13T10:00:00+02:00', endISO: '2026-05-13T10:30:00+02:00', dependsOn: ['a'] },
+        ],
+        dependencies: [],
+        rationale: '',
+        signalsDropped: [],
+      },
+      existingEvents: [],
+    });
+    assert.ok(depOrder.errors.some(e => e.code === 'dep_order'),
+      'must reject B-depends-on-A when B starts before A ends');
+  });
+
+  it('C15 — plan_week / get_week_plan / apply_week_plan exposed in agent tool registry', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(
+      '/Users/travisdayton/code/contra/src/agents/tools.ts',
+      'utf8',
+    );
+    for (const tool of ['plan_week', 'get_week_plan', 'apply_week_plan']) {
+      assert.match(src, new RegExp(`name:\\s*'${tool}'`),
+        `${tool} must be in CALENDAR_TOOLS`);
+      assert.match(src, new RegExp(`case '${tool}'`),
+        `tool dispatcher must handle ${tool}`);
+    }
+  });
+
+  it('C16 — Calendar agent prompt: rebuild flow uses plan_week + apply_week_plan, NOT a create loop', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(
+      '/Users/travisdayton/code/contra/src/agents/provisioner.ts',
+      'utf8',
+    );
+    assert.match(src, /plan_week/,
+      'rebuild flow must call plan_week');
+    assert.match(src, /apply_week_plan/,
+      'rebuild flow must call apply_week_plan');
+    assert.match(src, /ENGINEER the calendar/i,
+      'prompt must cite Travis\'s engineering directive');
+    // "Show the DAG" step is the critical user-trust gate — pin it
+    assert.match(src, /SHOW THE DAG|Plan <planId>/i,
+      'rebuild flow must show the DAG to the user before applying');
+  });
+
   it('Calendar agent uses Haiku (latency-sensitive)', async () => {
     const tid = await getTenantId();
     if (!tid) { console.warn('skip'); return; }

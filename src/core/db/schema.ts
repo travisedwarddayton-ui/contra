@@ -290,6 +290,32 @@ export const ENTITIES: EntitySchema[] = [
     graphIndexes: ['status', 'ownedByMe'],
   },
 
+  // ── Calendar DAG (WeekPlan — the engineered week) ──────────────────────────
+  //
+  // Travis 2026-05-12 directive: "the AI is not engineering my calendar,
+  // rather it's just adding more and more stuff without any logic". The
+  // WeekPlan is the explicit DAG the planner produces BEFORE any
+  // calendar write. Calendar events are projections of plan.blocks.
+  //
+  // One row per (tenantId, weekStartISO) — the latest builtAt wins as
+  // the working plan; older rows stay for audit. Status flips
+  // 'proposed' → 'applied' when the agent writes blocks to Google
+  // Calendar; older plans for the same week flip to 'superseded'.
+
+  {
+    name: 'WeekPlan',
+    mongoCollection: 'week_plans',
+    mongoKey: 'planId',
+    graphLabel: 'WeekPlan',
+    graphKey: 'planId',
+    mongoIndexes: [
+      { fields: { weekStartISO: 1, builtAt: -1 } }, // "latest plan for this week"
+      { fields: { status: 1, weekStartISO: -1 } },  // "active plans"
+      { fields: { builtAt: -1 } },
+    ],
+    graphIndexes: ['status', 'weekStartISO'],
+  },
+
   // ── Email DAG β (cluster + project + relationship layer) ──────────────────
   //
   // Travis 2026-05-12 directive: phase β of the email DAG. Layered atop α's

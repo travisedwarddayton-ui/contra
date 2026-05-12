@@ -296,6 +296,116 @@ export async function invokeCreateEvent(
 }
 
 // ===========================================================================
+// APPLY WEEK PLAN — write each plan.block to Google Calendar
+// ===========================================================================
+//
+// Travis 2026-05-12 reconciler: rebuild = fresh DAG, calendar reflects it.
+// This is the WRITE half. Reads a stored CanonicalWeekPlan from Mongo,
+// iterates blocks (already validated by planWeek), and creates one
+// Google Calendar event per block using the existing conflict-checked
+// invokeCreateEvent path. Block.status is flipped to 'written' on
+// success or 'conflicted' if the server-side gate refuses.
+//
+// Idempotent across re-runs: a block with status='written' and a
+// non-null eventId is SKIPPED on subsequent applies (the user can edit
+// the event in Google Calendar without losing their changes on the
+// next apply).
+
+import { getTenantDb } from '../../core/db/mongo.js';
+import type { CanonicalWeekPlan, CanonicalWeekBlock } from '../../core/canonical/week-plan.js';
+
+export interface ApplyWeekPlanResult {
+  planId:      string;
+  written:     number;
+  skipped:     number;     // already had eventId
+  conflicted:  number;     // server-side conflict gate refused
+  failed:      number;
+  /** Per-block detail for the agent to render. */
+  perBlock:    Array<{
+    blockId: string;
+    title:   string;
+    outcome: 'written' | 'skipped' | 'conflicted' | 'failed';
+    eventId: string | null;
+    reason?: string;
+  }>;
+}
+
+export async function invokeApplyWeekPlan(
+  tenantId: TenantId,
+  planId: string,
+): Promise<ApplyWeekPlanResult> {
+  const db = await getTenantDb(tenantId);
+  const planDoc = await db.collection('week_plans').findOne(
+    { planId },
+    { projection: { _id: 0 } },
+  ) as unknown as CanonicalWeekPlan | null;
+  if (!planDoc) throw new Error(`apply_week_plan: planId ${planId} not found`);
+
+  const perBlock: ApplyWeekPlanResult['perBlock'] = [];
+  let written = 0, skipped = 0, conflicted = 0, failed = 0;
+
+  // Sort blocks by start so dependency-ordered blocks land in order
+  // (the planner already validated dep_order; this just keeps the log
+  // readable and the Google Calendar audit trail chronological).
+  const ordered = [...planDoc.blocks].sort(
+    (a, b) => new Date(a.startISO).getTime() - new Date(b.startISO).getTime(),
+  );
+
+  for (const block of ordered) {
+    if (block.status === 'written' && block.eventId) {
+      skipped += 1;
+      perBlock.push({ blockId: block.blockId, title: block.title, outcome: 'skipped', eventId: block.eventId });
+      continue;
+    }
+    try {
+      const created = await invokeCreateEvent(tenantId, {
+        summary:     block.title,
+        description: block.description,
+        start:       block.startISO,
+        end:         block.endISO,
+      });
+      written += 1;
+      perBlock.push({ blockId: block.blockId, title: block.title, outcome: 'written', eventId: created.id });
+      await db.collection('week_plans').updateOne(
+        { planId, 'blocks.blockId': block.blockId },
+        { $set: { 'blocks.$.status': 'written', 'blocks.$.eventId': created.id } },
+      );
+    } catch (err: any) {
+      // The MCP layer wraps tool errors as { isError, content: [...] }
+      // and callToolForTenant doesn't throw — but invokeCreateEvent
+      // throws when it can't parse the result. Detect a conflict via
+      // the error message shape.
+      const msg = String(err?.message ?? err);
+      if (/reason["':\s]+conflict/i.test(msg) || /conflict/i.test(msg)) {
+        conflicted += 1;
+        perBlock.push({ blockId: block.blockId, title: block.title, outcome: 'conflicted', eventId: null, reason: msg });
+        await db.collection('week_plans').updateOne(
+          { planId, 'blocks.blockId': block.blockId },
+          { $set: { 'blocks.$.status': 'conflicted' } },
+        );
+      } else {
+        failed += 1;
+        perBlock.push({ blockId: block.blockId, title: block.title, outcome: 'failed', eventId: null, reason: msg });
+        await db.collection('week_plans').updateOne(
+          { planId, 'blocks.blockId': block.blockId },
+          { $set: { 'blocks.$.status': 'skipped' } },
+        );
+      }
+    }
+  }
+
+  if (written > 0) {
+    await db.collection('week_plans').updateOne(
+      { planId },
+      { $set: { status: 'applied' } },
+    );
+  }
+
+  console.log(`[gcal-agent] applied plan=${planId} written=${written} skipped=${skipped} conflicted=${conflicted} failed=${failed}`);
+  return { planId, written, skipped, conflicted, failed, perBlock };
+}
+
+// ===========================================================================
 // DISCONNECT
 // ===========================================================================
 
