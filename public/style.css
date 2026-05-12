@@ -1771,10 +1771,15 @@ html, body { height: 100%; font-family: var(--font); font-size: 14px; }
 .chart-canvas {
   display: block;
   width: 100% !important;
-  height: 240px !important;
+  height: 280px !important;
   margin-top: 10px;
 }
-.chart-card-pie .chart-canvas { height: 220px !important; }
+/* Pies need extra height for the bottom-positioned legend (one row per
+   2–3 series) — squeezing donut + legend laterally clipped labels like
+   "BAYER U.S. LLC" mid-word. Travis 2026-05-12. */
+.chart-card-pie .chart-canvas { height: 320px !important; }
+/* KPI cards are pure text; they don't need a canvas-shaped container. */
+.chart-card-kpi .chart-canvas { display: none; }
 
 /* KPI card — single big number + delta */
 .chart-card-kpi {

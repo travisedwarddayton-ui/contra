@@ -125,9 +125,21 @@ async function openAgent(agentId) {
       restored = Array.isArray(resp?.messages) ? resp.messages : [];
     } catch { /* server unreachable / no history — fall through to auto-brief */ }
     if (restored.length > 0) {
+      // History replay preserves both the text and any chart cards the
+      // agent emitted on that turn. Charts are stored on the assistant
+      // message; we replay them right after the text bubble so the
+      // user sees the exact same layout they saw originally. Travis
+      // 2026-05-12: "holded graphs are not resisting when I click off
+      // them and return".
       chatHistory = restored.map(m => ({ role: m.role, content: m.content }));
       for (const m of restored) {
-        appendMsg(m.role === 'user' ? 'user' : 'agent', m.content);
+        const role = m.role === 'user' ? 'user' : 'agent';
+        const bubble = appendMsg(role, m.content);
+        if (role === 'agent' && Array.isArray(m.charts) && bubble) {
+          for (const card of m.charts) {
+            renderChartCard(bubble, card);
+          }
+        }
       }
       scrollChat();
     } else if (activeAgent.autoBrief) {
@@ -419,8 +431,15 @@ async function sendCalendarChat() {
       if (!line.startsWith('data:')) continue;
       try {
         const data = JSON.parse(line.slice(5).trim());
-        if (data.type === 'text_delta') { text += data.delta; bubble.textContent = text; }
-        else if (data.type === 'error') { bubble.textContent = `Error: ${data.message}`; }
+        if (data.type === 'text_delta') {
+          // renderMarkdown so **bold** / lists / code don't show as raw
+          // asterisks (Travis 2026-05-12 — calendar panel was using
+          // textContent which left `**Current Status**` literal).
+          text += data.delta;
+          bubble.innerHTML = renderMarkdown(text);
+        } else if (data.type === 'error') {
+          bubble.innerHTML = renderMarkdown(`**Error:** ${data.message}`);
+        }
       } catch {}
     }
   }
@@ -1192,12 +1211,15 @@ async function handleSend(text, hidden = false) {
 
 function appendMsg(role, content) {
   const msgs = document.getElementById('chat-messages');
-  if (!msgs) return;
+  if (!msgs) return null;
   const div = document.createElement('div');
   div.className = `msg msg-${role}`;
   div.innerHTML = `<div class="msg-bubble">${renderMarkdown(content)}</div>`;
   msgs.appendChild(div);
   scrollChat();
+  // Return the bubble so callers (history replay) can append chart
+  // cards directly under the assistant's text.
+  return div.querySelector('.msg-bubble');
 }
 
 // Creates an agent bubble and returns its inner content element for streaming updates
@@ -1318,7 +1340,35 @@ function buildChartJs(canvas, card, unit) {
       options: {
         responsive: true, maintainAspectRatio: false, cutout: '60%',
         plugins: {
-          legend: { position: 'right', labels: { color: '#cbd5e1', boxWidth: 12 } },
+          // Bottom legend wraps naturally across rows — right-aligned
+          // legend was getting clipped on long labels ("BAYER U.S. LLC"
+          // truncated to "BAYER U.S. L"). Truncate at 24 chars as a
+          // backstop so the longest brand names don't push the legend
+          // height up too far. Travis 2026-05-12.
+          legend: {
+            position: 'bottom',
+            labels: {
+              color: '#cbd5e1',
+              boxWidth: 12,
+              padding: 10,
+              generateLabels: (chart) => {
+                const data = chart.data;
+                if (!data.labels?.length || !data.datasets?.length) return [];
+                const ds = data.datasets[0];
+                const bg = ds.backgroundColor;
+                return data.labels.map((label, i) => {
+                  const s = String(label);
+                  const truncated = s.length > 24 ? s.slice(0, 22) + '…' : s;
+                  return {
+                    text:      truncated,
+                    fillStyle: Array.isArray(bg) ? bg[i] : bg,
+                    hidden:    false,
+                    index:     i,
+                  };
+                });
+              },
+            },
+          },
           tooltip: { callbacks: { label: (ctx) => `${ctx.label}: ${formatChartValue(ctx.parsed, unit)}` } },
         },
       },

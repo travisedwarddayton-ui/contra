@@ -285,7 +285,10 @@ export async function invokeRefresh(tenantId: TenantId): Promise<{ count: number
   if (r.needsReauth) {
     console.warn(`[holded-agent] refresh: needs reauth for tenant ${tenantId}`);
   } else {
-    console.log(`[holded-agent] refresh: persisted ${r.canonical.length} transactions for tenant ${tenantId} (income=€${(r.summary?.incomeCents ?? 0) / 100}, expense=€${(r.summary?.expenseCents ?? 0) / 100})`);
+    // summary.incomeCents/expenseCents are NAME-only legacy — the
+    // underlying values are now euros (faithful to Holded). Single
+    // projector lives in ingestion-graph.ts. Don't divide by 100.
+    console.log(`[holded-agent] refresh: persisted ${r.canonical.length} transactions for tenant ${tenantId} (income=€${(r.summary?.incomeCents ?? 0).toFixed(2)}, expense=€${(r.summary?.expenseCents ?? 0).toFixed(2)})`);
   }
   return { count: r.canonical.length, needsReauth: r.needsReauth };
 }
@@ -387,54 +390,14 @@ export async function invokeDisconnect(tenantId: TenantId): Promise<void> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-function projectHoldedDocToCanonical(
-  raw: any,
-  docType: 'invoice' | 'purchase',
-): CanonicalTransaction | null {
-  if (!raw || typeof raw !== 'object') return null;
-  // Holded doc shape: { id, date, total, currency, status, contact, contactName, ... }
-  const id = String(raw.id ?? raw.documentId ?? '');
-  if (!id) return null;
-  const dateUnix = Number(raw.date ?? raw.docDate ?? 0);
-  const date = new Date(dateUnix * 1000);
-  const cents = Math.round(Math.abs(Number(raw.total ?? 0)) * 100);
-  const partyId = typeof raw.contact === 'string'   ? raw.contact
-               : typeof raw.contactId === 'string'  ? raw.contactId
-               : null;
-  const partyName = typeof raw.contactName === 'string' ? raw.contactName : null;
-  // Map Holded document type → finance.ts TransactionType.
-  // Sales invoice → income (credit revenue, debit AR). We collapse to the
-  // simpler "amount-with-direction" view; full double-entry ledgers come in
-  // Phase 4 when we model accounts proper.
-  const txnType: CanonicalTransaction['type'] = docType === 'invoice' ? 'invoice' : 'bill';
-  // Holded doesn't expose a chart-of-accounts dimension on documents;
-  // synthesise a stable accountId so primitives can group/aggregate.
-  const accountId   = docType === 'invoice' ? 'holded:revenue' : 'holded:expenses';
-  const accountName = docType === 'invoice' ? 'Revenue (Holded)' : 'Expenses (Holded)';
-
-  return {
-    transactionId:   `holded:${docType}:${id}`,
-    source:          'holded',
-    type:            txnType,
-    date,
-    postingDate:     null,
-    period:          null,
-    amount:          cents,
-    debit:           docType === 'invoice' ? 0     : cents,
-    credit:          docType === 'invoice' ? cents : 0,
-    currency:        String(raw.currency ?? 'EUR').toUpperCase(),
-    accountId,
-    accountName,
-    accountCode:     null,
-    offsetAccountId: null,
-    reference:       typeof raw.docNumber === 'string' ? raw.docNumber : null,
-    description:     typeof raw.notes      === 'string' ? raw.notes     : null,
-    memo:            null,
-    partyId,
-    partyName,
-    partyType:       docType === 'invoice' ? 'customer' : 'vendor',
-  };
-}
+// projectHoldedDocToCanonical was a duplicate of ingestion-graph.ts's
+// projectHoldedDoc that lingered with the cents-pad after the rest of
+// the pipeline moved to euro-faithful storage. The 15-min refresh job
+// was overwriting the IngestionGraph's faithful rows back to cents on
+// every cycle — Travis caught this 2026-05-12. Single projector now,
+// imported from ingestion-graph.ts; both paths produce identical
+// canonical shapes by construction.
+import { projectHoldedDoc as projectHoldedDocToCanonical } from './ingestion-graph.js';
 
 function extractDocsFromMcpResult(result: any): unknown[] {
   if (!result) return [];

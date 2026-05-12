@@ -1248,11 +1248,18 @@ app.post('/api/chat', requireAuthApi, async (req, res) => {
 
     console.log(`[api/chat] ${agentId}:${tenantId} — ${handCoded.length}+${mcp.length} tool(s); ${ephemeral ? 'ephemeral' : `history=${persistedHistory.length} (raw=${rawHistory.length}, rag=${ragBlock ? 'yes' : 'no'})`}`);
 
-    // Wrap `send` so we capture the final text for persistence on
-    // 'done'. Stream events still flow to the client unchanged.
+    // Wrap `send` so we capture the final text + every chart card for
+    // persistence on 'done'. Stream events still flow to the client
+    // unchanged. The captured charts get persisted alongside the
+    // assistant message so re-opening the agent replays the same
+    // visuals — Travis 2026-05-12: charts vanishing on return.
+    const collectedCharts: Array<Record<string, unknown>> = [];
     const sendAndCapture = (event: any) => {
       if (event && event.type === 'done' && typeof event.full_text === 'string') {
         fullAssistantText = event.full_text;
+      }
+      if (event && event.type === 'chart-card' && event.card && typeof event.card === 'object') {
+        collectedCharts.push(event.card as Record<string, unknown>);
       }
       send(event);
     };
@@ -1263,7 +1270,7 @@ app.post('/api/chat', requireAuthApi, async (req, res) => {
     //    non-fatal: the user already saw the reply; we log + continue.
     //    Ephemeral path skips persistence entirely.
     if (!ephemeral && fullAssistantText.length > 0) {
-      try { await appendTurnPair(tenantId, agentId, message, fullAssistantText); }
+      try { await appendTurnPair(tenantId, agentId, message, fullAssistantText, collectedCharts); }
       catch (err: any) { console.error('[api/chat] persist turn pair failed:', err?.message ?? err); }
     }
   } catch (err: any) {

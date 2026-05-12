@@ -53,6 +53,17 @@ export interface ChatMessage {
   content:    string;
   ts:         Date;
   embedding?: number[];
+  /**
+   * Chart cards emitted by the agent via the `chart` tool during this
+   * turn. Persisted on the assistant message so re-opening the agent
+   * replays the same visuals the user saw originally. Travis 2026-05-12:
+   * "holded graphs are not resisting when I click off them and return".
+   *
+   * Shape matches the SSE `chart-card` event's `card` payload — the
+   * client's renderChartCard() consumes it directly. The LLM never sees
+   * this field (it's stripped before being fed back as prompt history).
+   */
+  charts?:    Array<Record<string, unknown>>;
 }
 
 const CONVERSATION_ID = 'default';
@@ -110,6 +121,7 @@ export async function appendTurnPair(
   agentId:     string,
   userText:    string,
   assistantText: string,
+  charts:      Array<Record<string, unknown>> = [],
 ): Promise<void> {
   const now = new Date();
   let userEmbedding:      number[] | undefined;
@@ -134,6 +146,7 @@ export async function appendTurnPair(
     content: assistantText,
     ts: new Date(now.getTime() + 1), // strict ordering even on same-ms saves
     ...(assistantEmbedding ? { embedding: assistantEmbedding } : {}),
+    ...(charts.length > 0 ? { charts } : {}),
   };
 
   const col = await agentConversationsCol(tenantId);
