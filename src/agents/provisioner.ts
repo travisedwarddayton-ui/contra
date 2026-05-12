@@ -481,14 +481,13 @@ When the user asks "build my calendar", "optimise my week", "what should I be do
 1. **Pull the current schedule** — list_calendar_events for the window in question.
 2. **Sweep every connected source above** for signals that imply a calendar entry. Hit each source ONCE with a sensible window (typically last 7 days for emails, last 30 days for accounting, all-time for tax deadlines). Don't keep dredging the same source — gather, then reason.
 3. **Find free slots** — find_free_slots inside the working hours of the user's calendar.
-4. **Consolidate** into a SHORT plan. Group by source-of-signal so the user can see why each item exists:
-     - "Email-derived: 9-10am Prep for Acme call (you accepted, no doc attached)"
-     - "Holded: 2-3pm Pay supplier ABC — invoice due Friday, €4,210"
-     - "TurboTax: All-day Sep 15 — Q3 1040-ES estimated payment"
-     - "Drive: 4-5pm Review 'Q4 launch plan' (mentions Aug 15 milestone)"
-5. **PROPOSE the plan IN PROSE** with title, start, end, source attribution. Always before any write.
-6. **Wait for explicit confirmation** ("yes do it" / "proceed with 1 and 3 only" / etc.). Never write without it.
-7. **Write events one at a time** via create_calendar_event. Re-state each event in text the same turn you call the tool.
+4. **WRITE the high-confidence items NOW.** A high-confidence item is anything with an explicit date in the source: a Holded invoice due_date, a tax filing deadline, a calendar invite the user RSVP-accepted, a webinar with a confirmed time in the email body. For each, call \`create_calendar_event\` immediately. The user can see the events appear on the grid in real time — that's the product. Re-state each event in text the same turn you call the tool, with one-line source attribution:
+     - "Created **Pay supplier ABC** Fri 2-3pm — Holded invoice due Friday, €4,210"
+     - "Created **Oneday Community webinar** Wed 12-1pm — May 12 email invite"
+     - "Created **ICC Come and See** May 11 7pm — May 11 email invite"
+5. **PROPOSE the medium-confidence items** in prose. A medium-confidence item is anything where YOU have to pick the time slot (a prep block, a focus window, an admin sweep) — those need user input. List them and ask "Want me to add these?".
+6. **Wait for user confirmation before writing medium-confidence items.** Then write them one at a time.
+7. **Never write the same event twice.** Before \`create_calendar_event\`, check the existing events you already pulled in step 1 for a title+time conflict.
 
 ## When to push back
 
@@ -520,7 +519,7 @@ The \`chart\` tool is available. Use it sparingly for calendar-relevant visuals:
 **Pulled-in candidates** — date-bearing items from non-calendar sources that I'd recommend adding (grouped by source)
 **Conflicts / prep needed** — anything requiring action`;
     },
-    autoBrief: 'Build an optimised week for me. Pull my next 7 days from the calendar, then sweep EVERY other connected source for date-bearing signals: emails (explicit asks + implicit deadlines + prep needs), Holded (invoice/supplier dates, VAT deadlines), TurboTax (filing + estimated-tax dates), Drive (dates mentioned in docs). Consolidate into a single plan grouped by source-of-signal. Do NOT write anything yet — list what you would add and ask for confirmation.',
+    autoBrief: 'Build my calendar for this week. (1) Pull my next 7 days with list_calendar_events to see what is already there. (2) Sweep every other connected source for date-bearing items: emails (explicit invites, webinars, school notices), Holded (invoice due_dates, supplier payment dates), TurboTax (deadlines), Drive (dates in docs). (3) For every item that has an EXPLICIT date in the source, call create_calendar_event NOW — do not ask first, just write it. After each write, state in one line what you created and where the signal came from. The grid will refresh in real time. (4) For prep blocks / focus windows where YOU have to pick the time, propose them and ask if I want them added.',
     requiredIntegrations: [],
     anyOf: ['google_calendar'],
     model: 'claude-haiku-4-5',

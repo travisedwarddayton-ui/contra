@@ -36,6 +36,12 @@ export type StreamEvent =
   | { type: 'tool_progress'; message: string }
   | { type: 'text_delta'; delta: string }
   | { type: 'card'; card: Record<string, any> }
+  // Side-effect notification — the calendar agent just wrote/updated a
+  // Google Calendar event. The calendar panel listens for this and
+  // re-fetches its grid so the user sees the new event appear in real
+  // time. Travis 2026-05-12: "the agent shall update the actual
+  // calendar widget! not just respond with dates via chat".
+  | { type: 'calendar-changed'; tool: string }
   | { type: 'done'; full_text: string }
   | { type: 'error'; message: string };
 
@@ -269,6 +275,7 @@ export async function runAgentStream(
         // hand-coded executeTool path.
         const mcp = parseMcpToolName(block.name);
         let result: unknown;
+        let didError = false;
         try {
           if (mcp) {
             const raw = await callToolForTenant(
@@ -287,10 +294,23 @@ export async function runAgentStream(
             );
           }
         } catch (err: any) {
+          didError = true;
           // Surface tool errors to the LLM as text — it can recover or
           // explain the limitation rather than crashing the turn.
           result = { error: err?.message ?? String(err) };
         }
+
+        // Side-effect notifications. When a tool MUTATES state the user
+        // is looking at, emit a stream event so the UI can re-fetch
+        // immediately instead of waiting for the agent's prose to land.
+        // Travis 2026-05-12: "the agent shall update the actual calendar
+        // widget! not just respond with dates via chat" — without this
+        // emit the calendar grid kept showing 0 events after the agent
+        // wrote a real event to Google Calendar.
+        if (!didError && (block.name === 'create_calendar_event' || block.name === 'update_calendar_event')) {
+          onEvent({ type: 'calendar-changed', tool: block.name });
+        }
+
         return {
           type: 'tool_result' as const,
           tool_use_id: block.id,

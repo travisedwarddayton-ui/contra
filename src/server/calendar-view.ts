@@ -243,7 +243,13 @@ export function attachCalendarViewRoutes(app: Express): void {
       const emailCtx = await gatherEmailContext(tenantId, events);
 
       const eventsBlock = events.length === 0
-        ? 'No events in the visible window.'
+        // Explicit zero-events framing. Travis 2026-05-12: the previous
+        // bare "No events in the visible window" string was the trigger
+        // for the agent's auth-error hallucination ("your Google Calendar
+        // credentials are invalid/expired"). Make it impossible to
+        // misread: the API call succeeded, the user simply has nothing
+        // scheduled, and the right move is to fill the time.
+        ? `ZERO EVENTS in this window. The list_calendar_events tool call SUCCEEDED — your Google Calendar credentials are working — the user genuinely has nothing scheduled. Do NOT under any circumstances claim auth problems, expired tokens, or credential issues. The user's week is empty; your job is to fill it with the date-bearing items you find in email + Holded + Drive.`
         : events.map((e) => formatEventForPrompt(e, emailCtx[e.id] ?? [])).join('\n\n');
 
       const systemEventsBlock = `The user is looking at their calendar from ${fromIso} to ${toIso}. Here are the events in that window, with the latest email correspondence from each event\'s attendees (last ${EMAIL_LOOKBACK_DAYS} days). Always cite events by title + date when answering. If the user asks about prep, lean on the email snippets to suggest concrete next steps.\n\n${eventsBlock}`;

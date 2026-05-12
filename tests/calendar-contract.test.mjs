@@ -34,6 +34,34 @@ import { getToolsForIntegrations } from '../src/agents/tools.ts';
 // tenant in-memory and read provisionAgents's output. Skipping that and
 // testing the tool surface + prompt-builder directly via a re-export.
 
+describe('C0 — Agent loop fires calendar-changed SSE event on write', () => {
+  // Travis 2026-05-12: "the agent shall update the actual calendar
+  // widget! not just respond with dates via chat". The mechanism is an
+  // SSE event {type:'calendar-changed', tool: '...'} emitted from
+  // loop.ts whenever create_/update_calendar_event succeeds. The
+  // calendar panel listens for it and calls loadCalendarWeek().
+  // This test pins the source contract — the emit line must exist.
+  it('loop.ts contains the calendar-changed emit on tool success', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync('/Users/travisdayton/code/contra/src/agents/loop.ts', 'utf8');
+    assert.match(src, /calendar-changed/,
+      'loop.ts must emit { type: "calendar-changed" } when create/update_calendar_event succeeds');
+    assert.match(src, /create_calendar_event[\s\S]*update_calendar_event/,
+      'loop.ts must gate the emit on the two calendar-write tool names');
+  });
+
+  it('public/app.js listens for calendar-changed and refreshes the grid', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync('/Users/travisdayton/code/contra/public/app.js', 'utf8');
+    assert.match(src, /calendar-changed/, 'app.js must handle the calendar-changed SSE event');
+    // Locate the SSE event-type switch (where the handler lives) and
+    // verify it triggers loadCalendarWeek. Generous window for the
+    // explanatory comment between the event check and the call.
+    assert.match(src, /['"]calendar-changed['"][\s\S]{0,1200}loadCalendarWeek/,
+      'app.js calendar-changed handler must call loadCalendarWeek to refresh the grid');
+  });
+});
+
 describe('C1 — Calendar tool surface has the write tools', () => {
   it('create_calendar_event is registered when google_calendar is connected', () => {
     const tools = getToolsForIntegrations(['google_calendar']);
@@ -114,15 +142,21 @@ describe('C2-C5 — Calendar prompt is multi-source and write-on-confirmation', 
     });
   });
 
-  it('autoBrief gathers candidates first, does not pre-authorise writes', async () => {
+  it('autoBrief auto-writes high-confidence items (Travis 2026-05-12: "agent shall update the actual calendar widget")', async () => {
     const tid = await getTenantId();
     if (!tid) { console.warn('skip'); return; }
     await withDb(tenantDbName(tid), async (db) => {
       const cfg = await db.collection('agent_configs')
         .findOne({ agentId: 'calendar' }, { projection: { autoBrief: 1 } });
       if (!cfg) return;
-      assert.match(cfg.autoBrief, /do not write|ask for confirmation|propose|confirmation/i,
-        `autoBrief must ask for confirmation before writing — got: "${cfg.autoBrief}"`);
+      // The autoBrief MUST direct the agent to call create_calendar_event
+      // (or "write" / "add") on explicit-date items — NOT just propose them.
+      // Earlier shape said "Do NOT write anything yet" which left the user
+      // staring at an empty grid while the agent listed items in chat.
+      assert.match(cfg.autoBrief, /create_calendar_event|write it|just write|just add|do not ask first/i,
+        `autoBrief must direct the agent to actually write events — got: "${cfg.autoBrief}"`);
+      assert.ok(!/do not write anything yet/i.test(cfg.autoBrief),
+        'autoBrief still has the old "do not write anything yet" — agent will keep dumping prose without touching the calendar');
     });
   });
 

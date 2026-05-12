@@ -437,6 +437,14 @@ async function sendCalendarChat() {
           // textContent which left `**Current Status**` literal).
           text += data.delta;
           bubble.innerHTML = renderMarkdown(text);
+        } else if (data.type === 'calendar-changed') {
+          // The agent just wrote to Google Calendar — refresh the grid
+          // immediately so the user SEES the new event. Travis
+          // 2026-05-12: "the agent shall update the actual calendar
+          // widget! not just respond with dates via chat". Fire-and-
+          // forget — the load is fast (Google API + render) and the
+          // chat stream keeps flowing in parallel.
+          loadCalendarWeek().catch((err) => console.warn('[cal] refresh failed:', err));
         } else if (data.type === 'error') {
           bubble.innerHTML = renderMarkdown(`**Error:** ${data.message}`);
         }
