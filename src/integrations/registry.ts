@@ -55,6 +55,31 @@ export const INTEGRATION_CATALOG: IntegrationMeta[] = [
     docsUrl: 'https://developers.holded.com/',
   },
 
+  // ─── Tax (US-first) ───────────────────────────────────────────────────────
+  {
+    id: 'turbotax',
+    name: 'TurboTax',
+    icon: '🧾',
+    description: 'US tax returns: 1040s, schedules, refund/owed, withholding & estimates.',
+    // Agentic-login. TurboTax consumer has no public API — user signs in
+    // via their local Brave; the LangGraph at src/agents/turbotax/login-graph.ts
+    // navigates the post-login surface and scrapes prior returns,
+    // current-year-in-progress, schedule detail, and estimated-payment
+    // status into a per-tenant Mongo collection.
+    // Note: Intuit consumer ToS prohibits automated access — driver is
+    // the user's *own* CDP-attached browser, pacing is human-like, no
+    // headless. Mitigates but does not eliminate risk; document the
+    // trade-off in the wizard when surfacing this card.
+    authType: 'agent',
+    agenticLogin: true,
+    category: 'finance',
+    comingSoon: false,
+    onboardingComplexity: 'instant',
+    countryHint: 'US',
+    tags: ['tax', 'taxes', 'us', '1040', 'irs', 'turbotax', 'intuit', 'refund', 'schedule-c', 'withholding'],
+    docsUrl: 'https://turbotax.intuit.com/',
+  },
+
   // ─── Payments ─────────────────────────────────────────────────────────────
   {
     id: 'stripe',

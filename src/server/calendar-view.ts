@@ -22,6 +22,17 @@ import Anthropic from '@anthropic-ai/sdk';
 import { tenantIdFromSession, type TenantId } from '../core/types/branded.js';
 import { callToolForTenant, readTenantMcporterConfig } from '../core/agents/mcp.js';
 import { requireAuthApi } from '../core/middleware.js';
+// Wired into the full agent loop so Calendar can use the cross-source
+// tool surface (Holded / Drive / TurboTax / Email) the agent_configs
+// prompt directs it to consult. Without these, the calendar-chat
+// endpoint was an island with no tools — and Travis caught that the
+// "optimised calendar" pattern never actually optimised because the
+// agent couldn't reach the date-bearing signals.
+import { getAgentConfig } from '../agents/registry.js';
+import { runAgentStream } from '../agents/loop.js';
+import { getToolsForIntegrations } from '../agents/tools.js';
+import { discoverTenantMcpTools } from '../agents/mcp-tools.js';
+import { getTenant } from '../core/tenant.js';
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const GCAL_SERVER  = 'google_calendar';
@@ -237,35 +248,38 @@ export function attachCalendarViewRoutes(app: Express): void {
 
       const systemEventsBlock = `The user is looking at their calendar from ${fromIso} to ${toIso}. Here are the events in that window, with the latest email correspondence from each event\'s attendees (last ${EMAIL_LOOKBACK_DAYS} days). Always cite events by title + date when answering. If the user asks about prep, lean on the email snippets to suggest concrete next steps.\n\n${eventsBlock}`;
 
-      const stream = anthropic.messages.stream({
-        model: 'claude-sonnet-4-6',
-        max_tokens: 4096,
-        temperature: 0.2,
-        system: [
-          {
-            type: 'text',
-            text: 'You are the Calendar agent. You help the user understand what is on their schedule, what to prep for, and how to triage conflicts. Lead with the answer; cite event titles in brackets when relevant. If a question cannot be answered from the events + email snippets you have, say so and suggest the user open the specific email.',
-          },
-          {
-            type:          'text',
-            text:          systemEventsBlock,
-            cache_control: { type: 'ephemeral' },
-          } as any,
-        ],
-        messages: [
-          ...history.map((h) => ({ role: h.role, content: h.content })),
-          { role: 'user' as const, content: message },
-        ],
-      });
-
-      let full = '';
-      for await (const ev of stream) {
-        if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
-          full += ev.delta.text;
-          send({ type: 'text_delta', delta: ev.delta.text });
-        }
+      // Route through the proper agent loop:
+      //   - agentConfig.systemPrompt → the cross-source Calendar prompt
+      //     (Email + Holded + Drive + TurboTax + Calendar signals).
+      //   - systemEventsBlock → live grounding for the week the user is
+      //     looking at (events + recent email correspondence), appended
+      //     so the agent answers in the right window.
+      //   - full tool surface so the agent can actually CALL Holded /
+      //     Drive / etc. tools when the prompt directs it to.
+      const agentConfig = await getAgentConfig(tenantId, 'calendar');
+      if (!agentConfig) {
+        send({ type: 'error', message: 'Calendar agent not provisioned — connect Google Calendar to continue.' });
+        res.end();
+        return;
       }
-      send({ type: 'done', full_text: full });
+
+      const tenant = await getTenant(tenantId);
+      const [handCoded, mcp] = await Promise.all([
+        Promise.resolve(getToolsForIntegrations(tenant?.connectedIntegrations ?? [])),
+        discoverTenantMcpTools(tenantId).catch(() => []),
+      ]);
+      const tools = [...handCoded, ...mcp];
+      console.log(`[api/agents/calendar/chat] tenant=${tenantId} — ${handCoded.length}+${mcp.length} tool(s); events=${events.length}; window=${fromIso}→${toIso}`);
+
+      // Augment the saved cross-source prompt with the live week context.
+      // The prompt comes first (stable across requests, primary instruction
+      // set); the events block comes second (changes per week navigation).
+      const augmentedConfig = {
+        ...agentConfig,
+        systemPrompt: `${agentConfig.systemPrompt}\n\n## Current calendar window\n${systemEventsBlock}`,
+      };
+
+      await runAgentStream(augmentedConfig, tools, message, history, tenantId, undefined, send);
     } catch (err: any) {
       send({ type: 'error', message: err?.message ?? 'Chat failed' });
     }

@@ -240,6 +240,90 @@ const CALENDAR_TOOLS: Tool[] = [
 ];
 
 // ---------------------------------------------------------------------------
+// Presentation tools — universally available, independent of integrations
+// ---------------------------------------------------------------------------
+
+/**
+ * The chart tool emits a structured card the chat UI renders inline as a
+ * real interactive chart (Chart.js under the hood, per public/dashboard.html).
+ *
+ * The agent calls this AFTER it has pulled the underlying data with the
+ * relevant data tools. The chart tool does not fetch anything; it just
+ * declares the shape + values + presentation hints, and the loop
+ * surfaces a `card` SSE event to the client.
+ *
+ * The agent should still LEAD WITH the headline number in plain text
+ * before emitting a chart — the chart enriches the answer, it doesn't
+ * replace prose.
+ */
+const PRESENTATION_TOOLS: Tool[] = [
+  {
+    name: 'chart',
+    description:
+      'Render an interactive chart card inline in the chat. Call this AFTER you have pulled the data with the relevant data tools. ' +
+      'Always lead with a one-sentence text headline in your reply (the key number + so-what) BEFORE emitting the chart — the chart enriches the answer, it does not replace prose. ' +
+      'Choose the type that fits the question:\n' +
+      '  • `line`        — a metric over time (P&L, cash balance trend, revenue by month)\n' +
+      '  • `bar`         — comparison across discrete buckets (top customers, expense by category)\n' +
+      '  • `stacked_bar` — composition over a sequence (A/R aging buckets, expenses by category over months)\n' +
+      '  • `pie`         — share of a whole (single-window category mix)\n' +
+      '  • `kpi`         — one headline number + a delta (cash on hand, runway in months, MoM revenue)\n' +
+      '  • `table`       — a small list with mixed columns (overdue invoices, top suppliers with amounts + dates)\n' +
+      'You can emit MULTIPLE chart calls in a single reply to compose a CFO-grade view (e.g. KPI tiles up top, line + stacked bar below).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        type: {
+          type: 'string',
+          enum: ['line', 'bar', 'stacked_bar', 'pie', 'kpi', 'table'],
+          description: 'Chart kind. See tool description for when to use which.',
+        },
+        title: { type: 'string', description: 'Card title shown above the chart.' },
+        subtitle: { type: 'string', description: 'Optional small caption under the title (e.g. time window, source).' },
+        unit: {
+          type: 'string',
+          description: 'Display unit prefix/suffix for numeric values. Use "€" for euros, "$" for dollars, "%" for percent, "" for raw counts. Renderer auto-positions (prefix for currency, suffix for %).',
+        },
+
+        // For line / bar / stacked_bar:
+        labels: {
+          type: 'array',
+          description: 'X-axis labels for line / bar / stacked_bar charts. Length must match each series.values array length.',
+        },
+        series: {
+          type: 'array',
+          description:
+            'Series data for line / bar / stacked_bar. Each entry is {"name": "Revenue", "values": [1200, 1500, 1800], "color": "#optional"}. ' +
+            'For stacked_bar each series is one stack segment.',
+        },
+
+        // For kpi:
+        value: { type: 'number', description: 'KPI primary value. Use raw number; unit prefix/suffix is applied by the renderer.' },
+        delta: { type: 'number', description: 'Optional change vs prior period. Positive renders green ▲, negative renders red ▼.' },
+        delta_label: { type: 'string', description: 'Label for the delta, e.g. "MoM" / "vs last week".' },
+
+        // For pie:
+        slices: {
+          type: 'array',
+          description: 'Slices for a pie chart. Each entry is {"name": "Materials", "value": 12800}.',
+        },
+
+        // For table:
+        columns: {
+          type: 'array',
+          description: 'Column headers for a table card.',
+        },
+        rows: {
+          type: 'array',
+          description: 'Row data for a table card. Each row is an array of cell values aligned to columns.',
+        },
+      },
+      required: ['type', 'title'],
+    },
+  },
+];
+
+// ---------------------------------------------------------------------------
 // Tool registry — integration slug → tool array
 // ---------------------------------------------------------------------------
 
@@ -254,6 +338,12 @@ const TOOLS_BY_INTEGRATION: Record<string, Tool[]> = {
 export function getToolsForIntegrations(integrationIds: string[]): Tool[] {
   const seen = new Set<string>();
   const tools: Tool[] = [];
+  // Universal presentation tools — every agent gets these regardless of
+  // which integrations are connected. The chart tool produces value with
+  // data from anywhere (email volume trend, holded P&L, calendar load).
+  for (const tool of PRESENTATION_TOOLS) {
+    if (!seen.has(tool.name)) { seen.add(tool.name); tools.push(tool); }
+  }
   for (const id of integrationIds) {
     for (const tool of TOOLS_BY_INTEGRATION[id] ?? []) {
       if (!seen.has(tool.name)) {
@@ -567,6 +657,16 @@ export async function executeTool(
         }
       }
       return { count: free.length, free_slots: free };
+    }
+
+    // ── Presentation tools ───────────────────────────────────────────────────
+
+    case 'chart': {
+      // The chart tool has no side effects in the data layer — it's a
+      // *declaration* the loop translates into a `card` SSE event for
+      // the client. We echo back a tiny ack so the agent can reason
+      // about whether to emit follow-up cards.
+      return { card_emitted: true, type: input.type, title: input.title };
     }
 
     default:

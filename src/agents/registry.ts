@@ -54,3 +54,22 @@ export async function deleteAgentConfig(tenantId: string, agentId: string): Prom
   const col = await agentConfigsCol(tenantId);
   await col.deleteOne({ agentId });
 }
+
+// ---------------------------------------------------------------------------
+// Deactivate agent config (soft-remove on integration disconnect)
+// ---------------------------------------------------------------------------
+
+/**
+ * Flip `active: false` so getAgentList() stops returning this agent —
+ * sidebar drops it, chat router rejects it. Preferred over deleteAgentConfig
+ * because a subsequent reconnect just flips it back to true via the normal
+ * provisioner upsert path, without losing any per-agent config the user
+ * might have customised.
+ */
+export async function deactivateAgentConfig(tenantId: string, agentId: string): Promise<void> {
+  const col = await agentConfigsCol(tenantId);
+  await col.updateOne(
+    { agentId },
+    { $set: { active: false, updatedAt: new Date() } },
+  );
+}

@@ -13,6 +13,29 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: 6379
       BROWSERLESS_URL: ws://browserless:3000
+      # Agentic-login browser source.
+      #   local-cdp  → connect to the user's real, locally-running Chromium
+      #                browser (Brave/Chrome/Edge/Arc) via
+      #                host.docker.internal:9222. Requires the browser to be
+      #                launched once with --remote-debugging-port=9222
+      #                (run ./scripts/launch-browser-cdp.sh on the host).
+      #                Pro: zero Google re-login — uses existing session.
+      #   browserless → spawn a fresh disposable Chromium inside the
+      #                 browserless container. Pro: no host setup. Con:
+      #                 user re-enters Google credentials per provider.
+      BROWSER_SOURCE: local-cdp
+      LOCAL_CDP_URL: http://host.docker.internal:9222
+      # Force Node to resolve host.docker.internal to IPv4 first. Docker
+      # Desktop registers both A (192.168.65.254) and AAAA (fdc4:...::254)
+      # records, but only the IPv4 path is routable from the container to
+      # the host. Without this, Playwright's undici client picks the IPv6
+      # record and fails with ENETUNREACH before it can even try IPv4.
+      NODE_OPTIONS: --dns-result-order=ipv4first
+    extra_hosts:
+      # Mac/Windows Docker Desktop resolves host.docker.internal
+      # automatically; this line is a no-op there. On Linux it's required
+      # so the contra container can reach the user's Chrome on 9222.
+      - "host.docker.internal:host-gateway"
     volumes:
       # Persist per-tenant mcporter.json (MCP server registrations + OAuth
       # access tokens). Without this, every `docker compose build contra`

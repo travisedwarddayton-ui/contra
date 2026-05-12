@@ -42,6 +42,32 @@ export interface ConnectedIntegration {
   connectedAt: Date;
   lastSyncAt: Date | null;
   config: Record<string, any>;  // integration-specific stored config (no secrets)
+  /**
+   * Tiered-ingest lifecycle (Travis 2026-05-12 directive — per-integration
+   * IngestionGraph downloads to Mongo + FalkorDB, agent reads graph).
+   *
+   *   'pending'        — connected; the IngestionGraph is queued or in-flight
+   *                      on its `fetch_aggregates` node. Agent should reply
+   *                      "still pulling, top-line in ~20s".
+   *   'summary_ready'  — aggregates landed; agent can answer top-line
+   *                      questions. Month-batch loop is still backfilling
+   *                      older history.
+   *   'complete'       — month-batch loop hit an empty batch; full history
+   *                      is in the graph. Agent answers anything.
+   *   'failed'         — IngestionGraph terminated with a failure; surface
+   *                      ingestionError to the user, allow re-trigger.
+   * Missing/undefined means the integration was connected before the
+   * tiered-ingest architecture landed — treat as 'complete' for legacy
+   * compat so existing agents don't all start refusing to answer.
+   */
+  ingestionStatus?: 'pending' | 'summary_ready' | 'complete' | 'failed';
+  ingestionStartedAt?: Date | null;
+  ingestionSummaryAt?: Date | null;
+  ingestionCompleteAt?: Date | null;
+  ingestionError?: string | null;
+  /** Bookkeeping for the month-batch loop — last month we successfully
+   *  pulled (YYYY-MM). The next batch starts at month-before this. */
+  lastIngestedMonth?: string | null;
 }
 
 /**
@@ -70,6 +96,17 @@ export interface AgentConfig {
   toolIds: string[];
   autoBrief: string | null;
   active: boolean;
+  /**
+   * On the specified agent turn (1-indexed), pass `tool_choice: {type: 'any'}`
+   * to the Anthropic API so the model MUST call at least one tool that turn
+   * instead of writing text. Used to keep Haiku-tier models on rails for
+   * structured-output workflows where they tend to narrate when they could
+   * call a tool — Holded's CFO-dashboard composition is the canonical case:
+   * turn 1 pulls data via holded__* tools, turn 2 MUST call `chart` to
+   * compose cards (Haiku otherwise dumps line-by-line arithmetic as text).
+   * Omit / null for normal `tool_choice: auto` behaviour on every turn.
+   */
+  forceToolOnTurn?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -154,7 +191,15 @@ export interface Tool {
   description: string;
   input_schema: {
     type: 'object';
-    properties: Record<string, { type: string; description: string }>;
+    /**
+     * Each property is loosely typed because tool schemas legitimately
+     * vary — some need `enum` for finite choices (chart.type), some
+     * need nested `items`, some only need {type, description}. Tightening
+     * this would force casts at the call sites without buying real
+     * safety since the schema is consumed by the Anthropic API which
+     * validates it independently.
+     */
+    properties: Record<string, Record<string, any>>;
     required: string[];
   };
 }

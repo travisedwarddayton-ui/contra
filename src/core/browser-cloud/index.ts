@@ -32,6 +32,29 @@ export interface BrowserSession {
   /** Tenant + integration the session was started for (audit / per-tenant cleanup). */
   tenantId:     string;
   integrationId: string;
+  /**
+   * True when `browser` is a CDP-connected handle to the user's *real,
+   * locally-running* Chrome (provider = local-cdp). The dispatcher uses
+   * this to suppress operations that are safe-for-Browserless but
+   * destructive-for-real-Chrome:
+   *   - DO NOT addInitScript / prepareContext (would alter every tab the
+   *     user has open in their default profile until disconnect)
+   *   - DO NOT rehydrate stored cookies (would inject Contra-managed
+   *     cookies into the user's real profile)
+   *   - DO NOT persistTenantBrowser cookies (would exfiltrate the user's
+   *     real Google / provider cookies to a Contra-managed file)
+   *   - DO NOT close the default context on teardown (would close every
+   *     tab the user has open in their personal browser)
+   * Absent / false → the Browserless flow, where the entire context is
+   * disposable and all the above operations are correct.
+   */
+  isLocalUserBrowser?: boolean;
+  /**
+   * Pages this provider opened on the user's behalf. teardown() closes
+   * only these (not the surrounding context, which belongs to the user).
+   * Populated by the dispatcher (remote-browser.ts) right after newPage.
+   */
+  ownedPageIds?: Set<string>;
 }
 
 export interface BrowserCloudProvider {

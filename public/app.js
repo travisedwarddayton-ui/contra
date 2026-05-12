@@ -96,7 +96,7 @@ function renderSidebar() {
 }
 
 /* ─── Agent view router ──────────────────────────────────────────────────── */
-function openAgent(agentId) {
+async function openAgent(agentId) {
   if (activeAgent?.agentId === agentId) return;
   activeAgent = agents.find(a => a.agentId === agentId);
   if (!activeAgent) return;
@@ -114,7 +114,25 @@ function openAgent(agentId) {
     renderCalendarAgentView();
   } else {
     renderChatView();
-    if (activeAgent.autoBrief) handleSend(activeAgent.autoBrief, true);
+    // Restore the saved conversation BEFORE firing the auto-brief. The
+    // user reopening an agent expects to see their prior chat — not
+    // a fresh auto-brief on top of vanished context. Auto-brief only
+    // fires if there's no saved history (true cold-start for this
+    // agent on this tenant).
+    let restored = [];
+    try {
+      const resp = await apiFetch(`/api/agents/${encodeURIComponent(agentId)}/history`);
+      restored = Array.isArray(resp?.messages) ? resp.messages : [];
+    } catch { /* server unreachable / no history — fall through to auto-brief */ }
+    if (restored.length > 0) {
+      chatHistory = restored.map(m => ({ role: m.role, content: m.content }));
+      for (const m of restored) {
+        appendMsg(m.role === 'user' ? 'user' : 'agent', m.content);
+      }
+      scrollChat();
+    } else if (activeAgent.autoBrief) {
+      handleSend(activeAgent.autoBrief, true);
+    }
   }
 }
 
@@ -924,7 +942,10 @@ ${email.bodyText || email.snippet}`;
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'same-origin',
-      body: JSON.stringify({ message: prompt, agentId: activeAgent.agentId, history: [] }),
+      // ephemeral: this is a one-shot draft generator, NOT part of the
+      // user's chat with the agent. Server skips persistence + RAG on
+      // ephemeral=true so draft turns don't pollute conversation history.
+      body: JSON.stringify({ message: prompt, agentId: activeAgent.agentId, ephemeral: true }),
     });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
@@ -1088,10 +1109,13 @@ async function handleSend(text, hidden = false) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       credentials: 'same-origin',
+      // No `history` field — the server now owns conversation memory.
+      // It loads the persisted thread, applies the RAW_WINDOW tail, and
+      // RAGs older messages by similarity. Sending history from here
+      // would be redundant at best and conflicting at worst.
       body: JSON.stringify({
         message: text,
         agentId: activeAgent.agentId,
-        history: chatHistory.slice(0, -1),
       }),
     });
 
@@ -1123,7 +1147,23 @@ async function handleSend(text, hidden = false) {
             agentBubble = appendMsgStreaming();
           }
           fullText += event.delta;
-          agentBubble.innerHTML = renderMarkdown(fullText);
+          // Cards may already be inside this bubble. Re-render markdown
+          // into a separate text node so we don't clobber chart canvases.
+          const textNode = agentBubble.querySelector('.msg-text')
+            || agentBubble.appendChild(Object.assign(document.createElement('div'), { className: 'msg-text' }));
+          textNode.innerHTML = renderMarkdown(fullText);
+          scrollChat();
+
+        } else if (event.type === 'card') {
+          // Chart card from the agent's chart-tool call — render Chart.js
+          // inline inside the current agent bubble. If text hasn't
+          // started yet (agent emitted card BEFORE any text), we still
+          // create the bubble so the card lands somewhere visible.
+          if (!agentBubble) {
+            removeEl(typingId);
+            agentBubble = appendMsgStreaming();
+          }
+          renderChartCard(agentBubble, event.card);
           scrollChat();
 
         } else if (event.type === 'done') {
@@ -1172,6 +1212,164 @@ function appendMsgStreaming() {
   msgs.appendChild(div);
   scrollChat();
   return bubble;
+}
+
+// ─── Chart cards ───────────────────────────────────────────────────────────
+// Renders the structured chart payload the Holded / Insights agents emit
+// via the `chart` tool (server-side: src/agents/tools.ts PRESENTATION_TOOLS).
+// Six card kinds: line, bar, stacked_bar, pie use Chart.js canvases;
+// kpi + table render as pure DOM. All visual styling lives in style.css
+// under `.chart-card`.
+
+function renderChartCard(bubble, card) {
+  if (!bubble || !card || !card.type) return;
+  const wrap = document.createElement('div');
+  wrap.className = `chart-card chart-card-${card.type}`;
+
+  if (card.title) {
+    const h = document.createElement('div');
+    h.className = 'chart-card-title';
+    h.textContent = card.title;
+    wrap.appendChild(h);
+  }
+  if (card.subtitle) {
+    const s = document.createElement('div');
+    s.className = 'chart-card-subtitle';
+    s.textContent = card.subtitle;
+    wrap.appendChild(s);
+  }
+
+  const unit = typeof card.unit === 'string' ? card.unit : '';
+  const fmt = (n) => formatChartValue(n, unit);
+
+  if (card.type === 'kpi') {
+    const big = document.createElement('div');
+    big.className = 'chart-kpi-value';
+    big.textContent = fmt(card.value);
+    wrap.appendChild(big);
+    if (typeof card.delta === 'number') {
+      const d = document.createElement('div');
+      const up = card.delta >= 0;
+      d.className = `chart-kpi-delta ${up ? 'up' : 'down'}`;
+      d.textContent = `${up ? '▲' : '▼'} ${fmt(Math.abs(card.delta))}${card.delta_label ? ' ' + card.delta_label : ''}`;
+      wrap.appendChild(d);
+    }
+  } else if (card.type === 'table') {
+    const tbl = document.createElement('table');
+    tbl.className = 'chart-table';
+    const cols = Array.isArray(card.columns) ? card.columns : [];
+    const rows = Array.isArray(card.rows) ? card.rows : [];
+    if (cols.length) {
+      const thead = tbl.appendChild(document.createElement('thead'));
+      const tr = thead.appendChild(document.createElement('tr'));
+      for (const c of cols) {
+        const th = document.createElement('th');
+        th.textContent = String(c);
+        tr.appendChild(th);
+      }
+    }
+    const tbody = tbl.appendChild(document.createElement('tbody'));
+    for (const row of rows) {
+      const tr = document.createElement('tr');
+      for (const cell of row) {
+        const td = document.createElement('td');
+        td.textContent = typeof cell === 'number' ? fmt(cell) : String(cell ?? '');
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    wrap.appendChild(tbl);
+  } else {
+    // Chart.js path — line / bar / stacked_bar / pie
+    const canvas = document.createElement('canvas');
+    canvas.className = 'chart-canvas';
+    wrap.appendChild(canvas);
+    // Defer Chart() until canvas is in the DOM so layout sizing works.
+    requestAnimationFrame(() => buildChartJs(canvas, card, unit));
+  }
+
+  bubble.appendChild(wrap);
+}
+
+function buildChartJs(canvas, card, unit) {
+  if (typeof window.Chart === 'undefined') {
+    // Chart.js failed to load (CDN blocked, offline). Fail visibly so
+    // the user knows the card was meant to be a chart, not silent text.
+    canvas.replaceWith(Object.assign(document.createElement('div'), {
+      className: 'chart-card-error',
+      textContent: '(chart library failed to load)',
+    }));
+    return;
+  }
+  const palette = ['#6366f1', '#22d3ee', '#f59e0b', '#ec4899', '#10b981', '#a855f7', '#ef4444'];
+
+  const tickFmt = (val) => formatChartValue(val, unit);
+  const tooltipFmt = (ctx) => `${ctx.dataset.label ? ctx.dataset.label + ': ' : ''}${formatChartValue(ctx.parsed.y ?? ctx.parsed, unit)}`;
+
+  let chartConfig;
+  if (card.type === 'pie') {
+    const slices = Array.isArray(card.slices) ? card.slices : [];
+    chartConfig = {
+      type: 'doughnut',
+      data: {
+        labels: slices.map(s => s.name ?? ''),
+        datasets: [{ data: slices.map(s => Number(s.value) || 0), backgroundColor: slices.map((_, i) => palette[i % palette.length]) }],
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false, cutout: '60%',
+        plugins: {
+          legend: { position: 'right', labels: { color: '#cbd5e1', boxWidth: 12 } },
+          tooltip: { callbacks: { label: (ctx) => `${ctx.label}: ${formatChartValue(ctx.parsed, unit)}` } },
+        },
+      },
+    };
+  } else {
+    // line / bar / stacked_bar
+    const series = Array.isArray(card.series) ? card.series : [];
+    const isStacked = card.type === 'stacked_bar';
+    const isLine = card.type === 'line';
+    chartConfig = {
+      type: isLine ? 'line' : 'bar',
+      data: {
+        labels: Array.isArray(card.labels) ? card.labels : [],
+        datasets: series.map((s, i) => ({
+          label: s.name ?? `Series ${i+1}`,
+          data: Array.isArray(s.values) ? s.values.map(Number) : [],
+          backgroundColor: s.color ?? palette[i % palette.length],
+          borderColor:     s.color ?? palette[i % palette.length],
+          borderWidth: isLine ? 2 : 1,
+          tension: isLine ? 0.3 : 0,
+          fill: isLine && series.length === 1 ? 'origin' : false,
+          stack: isStacked ? 'stack0' : undefined,
+        })),
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        scales: {
+          x: { stacked: isStacked, grid: { color: 'rgba(148,163,184,0.08)' }, ticks: { color: '#94a3b8' } },
+          y: { stacked: isStacked, grid: { color: 'rgba(148,163,184,0.08)' }, ticks: { color: '#94a3b8', callback: tickFmt } },
+        },
+        plugins: {
+          legend: { display: series.length > 1, labels: { color: '#cbd5e1', boxWidth: 12 } },
+          tooltip: { callbacks: { label: tooltipFmt } },
+        },
+      },
+    };
+  }
+  new window.Chart(canvas, chartConfig);
+}
+
+function formatChartValue(n, unit) {
+  if (n == null || isNaN(n)) return '—';
+  const abs = Math.abs(n);
+  let body;
+  if (abs >= 1_000_000) body = (n / 1_000_000).toFixed(abs >= 10_000_000 ? 0 : 1) + 'M';
+  else if (abs >= 10_000) body = Math.round(n / 1000) + 'k';
+  else if (abs >= 1000) body = (n / 1000).toFixed(1) + 'k';
+  else body = (Math.round(n * 100) / 100).toString();
+  if (unit === '%') return body + '%';
+  if (unit === '€' || unit === '$') return unit + body;
+  return unit ? unit + body : body;
 }
 
 function appendTyping(id) {
@@ -2320,6 +2518,12 @@ async function disconnectIntegration(id) {
     const intg = integrations.find(i => i.id === id);
     if (intg) intg.connected = false;
     renderIntegrationGrid(document.getElementById('ob-body') || document.getElementById('integration-modal-body'));
+    // Refresh the sidebar agent list — without this, an agent backed by
+    // the just-disconnected integration would visually persist (the
+    // server already deactivated its config but the client cached the
+    // old list). This was the "I clicked disconnect but the agent
+    // didn't go away" bug.
+    await loadDashboard();
   } catch (err) {
     alert('Failed to disconnect: ' + err.message);
   }

@@ -88,14 +88,22 @@ const server = new McpServer({
 
 // ---- list_invoices --------------------------------------------------------
 
+// ---- list_invoices --------------------------------------------------------
+//
+// RAW shape (kept for the refresh path which canonicalises into Mongo +
+// FalkorDB via projectHoldedDocToCanonical). The chat path no longer
+// uses these directly — it reads canonical records via the separate
+// `query_transactions` tool below, which is fast (Mongo) and slim by
+// design.
+
 server.registerTool(
   'list_invoices',
   {
-    title: 'List Holded invoices',
-    description: 'List recent sales invoices (documents/invoice). Use `since` for time-windowed pulls.',
+    title: 'List Holded invoices (raw)',
+    description: 'List recent sales invoices (raw Holded shape). Used by the refresh pipeline to canonicalise into the tenant graph. For chat-time queries the agent should prefer `query_transactions`.',
     inputSchema: {
       limit: z.number().int().min(1).max(100).optional().describe('Max results (default 25, max 100).'),
-      since: z.number().int().optional().describe('Unix timestamp (seconds). Returns invoices with date >= since.'),
+      since: z.number().int().optional().describe('Unix timestamp (seconds).'),
     },
   },
   async ({ limit, since }) => {
@@ -112,8 +120,8 @@ server.registerTool(
 server.registerTool(
   'list_purchases',
   {
-    title: 'List Holded purchases',
-    description: 'List recent purchase documents / expenses. Use `since` for time-windowed pulls.',
+    title: 'List Holded purchases (raw)',
+    description: 'List recent purchase documents (raw Holded shape). Refresh-pipeline use; chat path should use `query_transactions`.',
     inputSchema: {
       limit: z.number().int().min(1).max(100).optional(),
       since: z.number().int().optional().describe('Unix timestamp (seconds).'),
@@ -133,8 +141,8 @@ server.registerTool(
 server.registerTool(
   'list_contacts',
   {
-    title: 'List Holded contacts',
-    description: 'List customers and suppliers.',
+    title: 'List Holded contacts (raw)',
+    description: 'List customers and suppliers (raw Holded shape). Refresh-pipeline use; chat path should use `query_parties`.',
     inputSchema: {
       limit: z.number().int().min(1).max(100).optional(),
     },
@@ -142,6 +150,187 @@ server.registerTool(
   async ({ limit }) => {
     const data = await holdedGet('/invoicing/v1/contacts', { limit: limit ?? 25 });
     return { content: [{ type: 'text', text: JSON.stringify(data) }] };
+  },
+);
+
+// ---- query_transactions / query_parties — GRAPH-BACKED chat tools ────────
+//
+// These read from the per-tenant Mongo `transactions` + `parties`
+// collections that the refresh pipeline populates via
+// persistFinanceTransactions. Canonical, slim by construction, fast.
+// This is what the Holded chat agent uses on every chat turn —
+// no live Holded API calls, no 30KB JSON dumps into the model.
+//
+// MongoDB connection is reused from the existing TENANT_ID env (set
+// by mcporter when spawning this server). Same pattern as
+// mcp-turbotax — proven shape.
+
+import { MongoClient } from 'mongodb';
+
+const MONGO_URI = process.env.MONGO_URI ?? 'mongodb://mongo:27017/contra';
+const TENANT_ID = process.env.TENANT_ID;
+const TENANT_DB = TENANT_ID ? `contra_${TENANT_ID.replace(/-/g, '_')}` : null;
+
+let _mongoClient: MongoClient | null = null;
+async function tenantDb() {
+  if (!TENANT_DB) throw new Error('TENANT_ID env var required for query_* tools');
+  if (!_mongoClient) {
+    _mongoClient = new MongoClient(MONGO_URI);
+    await _mongoClient.connect();
+  }
+  return _mongoClient.db(TENANT_DB);
+}
+
+server.registerTool(
+  'query_transactions',
+  {
+    title: 'Query canonical Holded transactions from the tenant graph',
+    description:
+      // Amounts are stored exactly as Holded returns them — natural
+      // currency unit (e.g. 4166.67 means €4,166.67). No cents
+      // conversion anywhere in the pipeline (Travis 2026-05-12: "just
+      // get from Holded into the database"). The LLM reads the same
+      // number the user sees in Holded's UI.
+      'Read canonical transactions (invoices and bills) from the tenant\'s graph. Slim shape: { transactionId, type ("invoice"|"bill"), date (ISO), amount (number, natural currency unit — 4166.67 means €4,166.67 in EUR), debit, credit, currency (ISO 4217), partyName, partyType, accountName, reference }. Always prefer this over `list_invoices` / `list_purchases` for chat-time analysis. Filter by `type`, `since` (ISO date), `limit`.',
+    inputSchema: {
+      type:  z.enum(['invoice', 'bill', 'all']).optional().describe('Filter by transaction type. Default "all".'),
+      since: z.string().optional().describe('ISO date (e.g. "2026-01-01"). Returns transactions with date >= since.'),
+      limit: z.number().int().min(1).max(500).optional().describe('Max results (default 100).'),
+    },
+  },
+  async ({ type, since, limit }) => {
+    const db = await tenantDb();
+    const filter: Record<string, unknown> = { source: 'holded' };
+    if (type && type !== 'all') filter.type = type;
+    if (since) {
+      const d = new Date(since);
+      if (!Number.isNaN(d.getTime())) filter.date = { $gte: d };
+    }
+    const rows = await db.collection('transactions')
+      .find(filter, {
+        projection: {
+          _id: 0,
+          transactionId: 1, type: 1, date: 1,
+          amount: 1, debit: 1, credit: 1, currency: 1,
+          partyId: 1, partyName: 1, partyType: 1,
+          accountName: 1, reference: 1,
+        },
+      })
+      .sort({ date: -1 })
+      .limit(Math.min(limit ?? 100, 500))
+      .toArray();
+    return { content: [{ type: 'text', text: JSON.stringify(rows) }] };
+  },
+);
+
+server.registerTool(
+  'query_parties',
+  {
+    title: 'Query canonical Holded parties (customers + suppliers) from the tenant graph',
+    description:
+      'Read canonical parties from the tenant\'s graph. Slim shape: name, kind ("customer"|"supplier"|"other"), email, lastSeenAt. Filter by `kind`.',
+    inputSchema: {
+      kind:  z.enum(['customer', 'supplier', 'other', 'all']).optional(),
+      limit: z.number().int().min(1).max(500).optional(),
+    },
+  },
+  async ({ kind, limit }) => {
+    const db = await tenantDb();
+    const filter: Record<string, unknown> = { source: 'holded' };
+    if (kind && kind !== 'all') filter.kind = kind;
+    const rows = await db.collection('parties')
+      .find(filter, { projection: { _id: 0, partyId: 1, name: 1, kind: 1, email: 1, lastSeenAt: 1 } })
+      .sort({ lastSeenAt: -1 })
+      .limit(Math.min(limit ?? 100, 500))
+      .toArray();
+    return { content: [{ type: 'text', text: JSON.stringify(rows) }] };
+  },
+);
+
+// ---- find_similar_transactions — RAG retrieval ──────────────────────────
+//
+// Embed the user's natural-language question with voyage-finance-2 (same
+// model the IngestionGraph used to embed the corpus) and rank the
+// tenant's transactions by cosine similarity. Returns the top-K rows in
+// the same slim shape as query_transactions, ordered by relevance.
+//
+// Travis 2026-05-12 directive: financial RAG MUST use voyage-finance-2
+// end-to-end. The IngestionGraph's `validate_embedding_policy` node
+// enforces it on the corpus side; this tool reads `embeddingModel` off
+// the rows and refuses to mix models on the query side.
+
+const VOYAGE_URL = 'https://api.voyageai.com/v1/embeddings';
+const FINANCE_MODEL = 'voyage-finance-2';
+
+async function embedQueryVoyageFinance(text: string): Promise<number[]> {
+  const key = process.env.VOYAGE_API_KEY;
+  if (!key) throw new Error('VOYAGE_API_KEY env var required for find_similar_transactions');
+  const res = await fetch(VOYAGE_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+    body: JSON.stringify({ model: FINANCE_MODEL, input: [text], input_type: 'query' }),
+  });
+  if (!res.ok) throw new Error(`Voyage error ${res.status}: ${await res.text()}`);
+  const json = (await res.json()) as { data: Array<{ embedding: number[] }> };
+  return json.data[0].embedding;
+}
+
+function cosineSim(a: number[], b: number[]): number {
+  if (a.length !== b.length) return -1;
+  let dot = 0, na = 0, nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    na  += a[i] * a[i];
+    nb  += b[i] * b[i];
+  }
+  const denom = Math.sqrt(na) * Math.sqrt(nb);
+  return denom === 0 ? -1 : dot / denom;
+}
+
+server.registerTool(
+  'find_similar_transactions',
+  {
+    title: 'Semantic search over the tenant\'s Holded transactions (RAG)',
+    description:
+      'Embed `query` with voyage-finance-2 and return the top-`k` most semantically similar transactions from the tenant graph. Use for questions like "which expenses look like travel?", "anything recurring monthly?", "biggest enterprise consulting clients" — anywhere lexical filters fall short. Returns the same slim shape as `query_transactions` (amount is in the natural currency unit, NOT cents) plus a `score` field (cosine similarity, higher is more relevant).',
+    inputSchema: {
+      query: z.string().min(1).describe('Natural-language question to search the corpus for.'),
+      k:     z.number().int().min(1).max(50).optional().describe('Top-K to return (default 8).'),
+      type:  z.enum(['invoice', 'bill', 'all']).optional().describe('Optional pre-filter before scoring.'),
+    },
+  },
+  async ({ query, k, type }) => {
+    const db = await tenantDb();
+    const filter: Record<string, unknown> = {
+      source: 'holded',
+      embedding: { $exists: true, $ne: null },
+      embeddingModel: FINANCE_MODEL,
+    };
+    if (type && type !== 'all') filter.type = type;
+    const candidates = await db.collection('transactions')
+      .find(filter, {
+        projection: {
+          _id: 0,
+          transactionId: 1, type: 1, date: 1,
+          amount: 1, debit: 1, credit: 1, currency: 1,
+          partyId: 1, partyName: 1, partyType: 1,
+          accountName: 1, reference: 1, description: 1,
+          embedding: 1,
+        },
+      })
+      .toArray();
+    if (candidates.length === 0) {
+      return { content: [{ type: 'text', text: JSON.stringify({ rows: [], note: 'no embedded transactions found — has IngestionGraph completed?' }) }] };
+    }
+    const qvec = await embedQueryVoyageFinance(query);
+    const scored = candidates
+      .map((c: any) => {
+        const { embedding, ...rest } = c;
+        return { ...rest, score: cosineSim(qvec, embedding) };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, Math.min(k ?? 8, 50));
+    return { content: [{ type: 'text', text: JSON.stringify(scored) }] };
   },
 );
 

@@ -28,6 +28,7 @@ import { enqueueJob, scheduleRecurring, QUEUE_REFRESH } from '../queue/index.js'
 import { registerTenantWorkers } from '../agents/workers.js';
 import * as holdedAgent from '../../agents/holded/graph.js';
 import { runHoldedLoginExtractionGraph } from '../../agents/holded/login-graph.js';
+import { runHoldedIngestion } from '../../agents/holded/ingestion-graph.js';
 
 const HOLDED_LOGIN_URL = 'https://app.holded.com/login';
 
@@ -147,6 +148,16 @@ export const holdedExtractor: AgenticLoginExtractor = {
       tenantId: ctx.tenantId, agentId: holdedAgent.HOLDED_AGENT_ID, workflow: 'refresh', integrationId: 'holded',
     });
     await connectIntegration(ctx.tenantId, 'holded', {});
+
+    // Kick off the tiered IngestionGraph in the background. Non-blocking
+    // per Travis's directive — the agent appears in the sidebar
+    // immediately; the IngestionGraph advances connected_integrations
+    // .ingestionStatus through pending → summary_ready → complete as
+    // data lands in Mongo + FalkorDB. The chat path reads that status
+    // and adapts its answer if the user chats before complete.
+    runHoldedIngestion(ctx.tenantId).catch((err) => {
+      console.error(`[holded-ingest] background ingestion threw for tenant ${ctx.tenantId}:`, err?.message ?? err);
+    });
   },
 };
 

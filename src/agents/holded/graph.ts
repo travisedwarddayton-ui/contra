@@ -30,6 +30,7 @@ import {
   removeTenantMcpServer,
 } from '../../core/agents/mcp.js';
 import { compileFor, invokeAgent } from '../../core/agents/base.js';
+import { deactivateAgentConfig } from '../registry.js';
 import {
   agentId as makeAgentId,
   type TenantId,
@@ -93,7 +94,20 @@ const ConnectState = Annotation.Root({
  * AEAT / DEHU tools.
  */
 async function buildMcpHoldedEnv(tenantId: TenantId, apiKey: string): Promise<Record<string, string>> {
-  const env: Record<string, string> = { HOLDED_API_KEY: apiKey };
+  const env: Record<string, string> = {
+    HOLDED_API_KEY: apiKey,
+    // Required by the graph-backed `query_transactions` / `query_parties`
+    // tools — they read from the tenant's Mongo via these env vars (the
+    // refresh pipeline writes there via persistFinanceTransactions).
+    MONGO_URI: process.env.MONGO_URI ?? 'mongodb://mongo:27017/contra',
+    TENANT_ID: tenantId,
+    // Required by the `find_similar_transactions` RAG tool — it embeds
+    // the user's query with voyage-finance-2 (matching what
+    // embed_transactions in IngestionGraph wrote into Mongo) and cosine-
+    // ranks the corpus. Travis 2026-05-12 directive: financial RAG must
+    // use voyage-finance-2 end-to-end.
+    ...(process.env.VOYAGE_API_KEY ? { VOYAGE_API_KEY: process.env.VOYAGE_API_KEY } : {}),
+  };
   const cert = await loadHoldedCert(tenantId);
   if (cert) {
     env.HOLDED_CERT_PFX_BASE64 = cert.pfxBase64;
@@ -355,6 +369,15 @@ export async function invokeClearCert(
 
 export async function invokeDisconnect(tenantId: TenantId): Promise<void> {
   await removeTenantMcpServer(tenantId, HOLDED_MCP_SERVER_NAME);
+  // Soft-remove the user-facing chat agent so getAgentList() filters
+  // it out of the sidebar. Critical id distinction:
+  //   • HOLDED_AGENT_ID ('holded-agent') is the LangGraph CHECKPOINT id
+  //     used by invokeAgent for the connect graph — internal plumbing.
+  //   • 'holded' is the AGENT_CONFIGS row id the provisioner writes
+  //     for the sidebar entry. THIS is what we need to deactivate.
+  // Earlier code passed HOLDED_AGENT_ID, which never matched any
+  // agent_configs row, leaving the sidebar entry stuck after disconnect.
+  await deactivateAgentConfig(tenantId, 'holded');
   // Cert lives in integration_credentials; deleteCredentials in server.ts
   // covers it on the DELETE /api/integrations/holded path.
   console.log(`[holded-agent] disconnected for tenant ${tenantId}`);

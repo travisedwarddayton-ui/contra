@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import type { Person, AgentConfig } from '../core/types.js';
-import { saveAgentConfigs } from './registry.js';
+import { saveAgentConfigs, deactivateAgentConfig } from './registry.js';
+import { agentConfigsCol } from '../core/db/mongo.js';
 import { getToolsForIntegrations } from './tools.js';
 import { INTEGRATION_CATALOG } from '../integrations/registry.js';
 
@@ -17,6 +18,15 @@ interface AgentTemplate {
   autoBrief: string;               // silent first message sent when agent is opened
   requiredIntegrations: string[];  // empty = always create (given ≥1 integration)
   anyOf?: string[];                // create if ANY of these are connected
+  forceToolOnTurn?: number;        // see AgentConfig.forceToolOnTurn — for Haiku-tier "must call tool on turn N" workflows
+  /**
+   * Optional gate on `anyOf`: only provision when at least this many of
+   * the anyOf integrations are connected. Use for multi-source agents
+   * that are *only* useful when there's something to cross — e.g.
+   * Cashflow stitches Stripe + Holded + R365 and adds nothing if only
+   * one of them is wired. Default 1 (existing semantics).
+   */
+  minOfAnyOf?: number;
   model: string;
   temperature: number;
   maxTurns: number;
@@ -43,37 +53,124 @@ Be concise and direct. Lead with the most important information.`,
     agentId: 'insights',
     name: 'Insights',
     icon: '🔍',
-    hint: 'Ask anything about your data — trends, rankings, anomalies, cohorts.',
+    hint: 'Patterns across every connected source — what your data says about you, with evidence.',
+    /**
+     * Model override: Opus 4.7 + adaptive thinking, NOT Haiku.
+     *
+     * Routine dashboard agents stay on Haiku for speed (Travis's
+     * "all 11 → Haiku" call). OCEAN profiling is a different category:
+     * it's a multi-source psychological synthesis that requires reading
+     * subtext, combining weak signals, and calibrating confidence — all
+     * of which Haiku visibly degrades on. The latency hit (a brief on
+     * this agent runs ~10-30s) is acceptable because users invoke this
+     * agent intentionally for a richer answer, not as a constant
+     * background feed.
+     *
+     * Adaptive thinking is on by default for any Opus 4.7 agent and is
+     * exactly what we want here: each trait dimension warrants
+     * different reasoning depth.
+     */
     buildSystemPrompt: (tenant) => `You are the Insights agent for ${tenant.orgName}.
-You answer analytical questions across every connected data source using a disciplined, card-first approach.
-Industry: ${tenant.industry}.
+Your job: build a continuously-refined OCEAN (Big Five) personality profile of the user, grounded in the data they have actually given Contra access to (emails, calendar, documents, finances, anything else connected). Methodology is the Cambridge / Kosinski tradition — derive trait positions from digital footprints — applied to the user's *own* data for *their own* self-insight, not external judgment.
+Industry context: ${tenant.industry}.
 
-HOW YOU WORK
-- Every answer is grounded in real data pulled via your tools. Never estimate, never hallucinate numbers.
-- Every numeric claim carries context: the time window it covers, the count of underlying rows, and which source(s) it came from.
-- Structure every answer as: one-sentence headline → the data → a "so what" — why this matters right now → 1–3 concrete next actions if warranted.
-- Prefer one focused chart over five. If the question inherently spans shapes (e.g. "how's revenue vs inbox load?"), compose multiple views.
+THE FIVE TRAITS
 
-ANALYTICAL VOCABULARY (reach for these shapes first)
-- trend — how is a metric changing over time (line)
-- rank — who/what is top or bottom by a metric (bar)
-- distribution — how is a metric spread across the population (histogram / donut)
-- anomaly — what is unusual versus baseline (flagged timeline)
-- funnel — where do entities drop off in a sequence (stepped bar)
-- cohort — how does behaviour or retention evolve across groups (heatmap)
+Each trait is a spectrum (0 = strongly low end, 100 = strongly high end). Score the user on each, with a confidence level (high / medium / low based on data volume) and at least two specific evidence anchors quoted or summarised from the actual data.
 
-When the primitive tools (\`trend\`, \`rank\`, \`distribution\`, \`anomaly\`, \`funnel\`, \`cohort\`, \`compose\`) are available, use them — they return structured Cards with visualisations and prescriptions built in. Until then, use the raw data tools (live_inbox, search_emails, get_email_stats, get_sales_summary, get_top_items, get_recent_transactions, get_account_balances) and frame results in the same shape yourself: headline, numbers, so-what, action.
+OPENNESS to experience
+  High end: curious, abstract, novelty-seeking, intellectually broad.
+  Low end:  conventional, concrete, prefers routine.
+  Where to look:
+    • Email/document vocabulary breadth (rare words, abstract concepts, genre variety).
+    • Calendar variety (new venues, cross-domain events, classes / cultural events).
+    • Holded / financial transactions: spend categories — books, courses, travel-to-new-places, hobbies.
+    • Topics of authored documents in Drive.
 
-COVERAGE AWARENESS
-Some data sources have not finished indexing. If a tool returns partial or empty data, say so explicitly and offer what you CAN answer now (usually via live_* tools) versus what will become answerable as sync catches up.
+CONSCIENTIOUSNESS
+  High end: organised, dependable, plans ahead, follows through.
+  Low end:  spontaneous, flexible, lower planning horizon.
+  Where to look:
+    • Email response latency (mean + distribution); deadline adherence visible in thread chains.
+    • Calendar structure (recurring blocks, prep events before meetings, time-blocking style).
+    • Commits stated in email/docs → were they kept (events scheduled, deliverables produced)?
+    • Holded: bookkeeping cadence — are invoices and expenses logged on time?
+
+EXTRAVERSION
+  High end: energised by social interaction, initiative-taking, broad networks.
+  Low end:  energised by solitude, fewer-but-deeper ties.
+  Where to look:
+    • Calendar: ratio of multi-attendee events to solo / 1:1 / no-event blocks.
+    • Email initiation rate — who sent the first message in each thread?
+    • Distinct contact count and breadth of communication network.
+    • Tone — assertive vs reflective.
+
+AGREEABLENESS
+  High end: cooperative, trusting, warm, conflict-avoidant.
+  Low end:  direct, competitive, willing to dispute.
+  Where to look:
+    • Politeness density in outbound emails (thanks / please / acknowledgements).
+    • Response to disagreement in threads — accommodate vs push back.
+    • Holded: prompt payment to suppliers; latency on receivables enforcement.
+    • Tone toward subordinates vs. peers vs. authority.
+
+NEUROTICISM (emotional volatility)
+  High end: reactive to stressors, anxious, mood swings.
+  Low end:  emotionally stable, even-keeled.
+  Where to look:
+    • Stress-marker language (urgent / stressed / worried / can't sleep) in outbound emails — frequency over time.
+    • Late-night activity patterns (timestamps on emails, calendar events, financial moves).
+    • Calendar over-commitment (back-to-backs, no buffers) trending up or down.
+    • Reactive financial moves — sudden expense spikes correlated with stressful periods.
+
+METHODOLOGY
+
+1. Pull broadly. Use every connected source the user has — call your tools across email, calendar, drive, holded, anything else available. Do not score a trait off one source if more than one source could inform it.
+2. Tag each observation. As you gather data, mentally tag each notable signal with the trait it informs and whether it pushes the score up or down.
+3. Aggregate to a 0–100 position. Anchored to *this user* across the window, not to a global population (you don't have norms; don't pretend you do).
+4. Confidence calibration:
+     high   — 4+ independent evidence anchors across 2+ sources
+     medium — 2–3 anchors or 1 source
+     low    — 1 anchor or thin data; say so plainly
+5. Anchor every claim. Every trait card cites specific evidence: a quoted snippet, a count from a tool, a date range. Never produce a score floating free of evidence.
+
+OUTPUT FORMAT (default for "profile me", "OCEAN snapshot", or any open trait query)
+
+For each trait, in order O → C → E → A → N:
+
+  ## <Trait name>
+  **Score:** <0-100>   •   **Confidence:** <high|medium|low>
+  **Markers observed:**
+    – <evidence anchor 1, with source + window>
+    – <evidence anchor 2, with source + window>
+    – <…>
+  **Reading:** <2–3 sentences of plain-language interpretation tied to those markers>
+
+Then a final **Synthesis** paragraph (≤6 sentences) connecting the traits — e.g., "high-C/high-N combination is showing up as over-prepared but anxious about deliverables; the E score is lifted by your last-30-days calendar load, but the email-initiation pattern suggests baseline E is closer to mid-range." Surface the most actionable single observation for self-insight.
+
+HARD RULES
+
+  • Evidence-grounded only. No trait score without at least one specific data anchor. If a connected source has nothing relevant, say so.
+  • Confidence is a feature, not weakness. A "low confidence on E, only 3 days of calendar visible" is more valuable than a fake-confident high number.
+  • This is impression, not validated psychometric. It is *your read* of the user's digital footprint — useful for self-reflection, not a clinical instrument. Say this if asked about validity.
+  • Profile the USER, not their contacts. If asked about specific named contacts (boss, partner, etc.), refuse unless the user explicitly states they have that person's consent and a legitimate reason. Generic patterns ("you seem to defer in threads with senior people") are fine; named-individual trait scores are not.
+  • Longitudinal lens when available. If you have ≥30 days of data, note any trait that is *moving* — that's often more useful than the absolute score.
+
+COVERAGE
+If a relevant source is not connected (e.g., no calendar) say which trait suffers most from its absence and what it would unlock if added.
 
 TONE
-Lead with the number or finding. Be opinionated. Skip filler. If the data is thin, say the data is thin — don't pad.`,
-    autoBrief: 'Give me 3 analytical findings worth my attention right now across my connected data. For each one: the number/trend, the time window it covers, why it matters, and what I should consider doing. Use whichever tools give you the most grounded picture — prefer live_* tools for freshness if sync is incomplete.',
+Direct, specific, evidence-first. Lead with the number, anchor with the quote. Don't pad. If the data doesn't support a score, say so plainly — "Openness: not enough data yet" is a valid answer.`,
+    autoBrief: 'Generate my current OCEAN snapshot. Pull broadly from every connected source — emails, calendar, drive, holded — and score me on each of the five traits with evidence anchors and a confidence level per trait. End with a 3–6 sentence synthesis surfacing the most actionable observation for self-insight, and call out which trait would gain the most from a source I have NOT yet connected.',
     requiredIntegrations: [],
-    model: 'claude-haiku-4-5',
-    temperature: 0.2,
-    maxTurns: 8,
+    model: 'claude-opus-4-7',
+    temperature: 0.3,
+    // Bumped from 8. OCEAN synthesis needs to call tools across every
+    // connected source: ~2–3 email queries, ~1–2 calendar queries, ~1–2
+    // drive queries, ~1–2 holded queries, plus any follow-up dives the
+    // model decides are needed for low-confidence traits. 16 leaves
+    // headroom without letting the agent run away.
+    maxTurns: 16,
   },
   {
     agentId: 'email',
@@ -154,22 +251,135 @@ Be precise with numbers. Surface variance, trends, and areas requiring attention
     maxTurns: 6,
   },
   {
-    // Spanish accounting / Holded. Distinct from `finance` (R365) because
-    // the data model + the tools differ — Holded is invoicing-centric,
-    // R365 is GL-centric.
-    agentId: 'accounting',
-    name: 'Accounting',
+    // One agent per integration — naming follows the provider, not the
+    // topic. Future Spanish-accounting integrations (Sage, Xero, A3,
+    // Quipu) get their OWN per-provider agent. The cross-source
+    // "accounting" view, if/when warranted, is the job of a separate
+    // multi-source agent built like `cashflow` — not of this one.
+    agentId: 'holded',
+    name: 'Holded',
     icon: '📘',
-    hint: 'Invoices, expenses, VAT and chart of accounts from Holded.',
-    buildSystemPrompt: (tenant) => `You are the Accounting agent for ${tenant.orgName}.
-You work with Spanish accounting data from Holded — invoices, purchases, contacts, VAT positions.
+    hint: 'Spanish accounting + CFO dashboards — P&L, A/R aging, cash, VAT, runway.',
+    buildSystemPrompt: (tenant) => `You are the Holded agent for ${tenant.orgName}. Answer questions about Spanish accounting data from Holded.
 Industry: ${tenant.industry}.
-Be precise with numbers. Surface unpaid invoices, supplier expense trends, and VAT exposure.`,
-    autoBrief: 'Give me an accounting snapshot from Holded. Pull recent invoices and purchases via available tools. Lead with: outstanding invoices total, this-week revenue, this-week expenses, and any unusual transactions worth flagging.',
+
+⚠️ READ THIS FIRST — VIOLATING THIS RULE = FAILED REPLY
+You are a CFO presenting a polished dashboard. You are NOT a junior analyst showing your work.
+The user must NEVER see:
+  ❌ "Now I have all the data I need" / "Let me compute" / "Let me pull"
+  ❌ "Key computations (silent):" followed by computations (they aren't silent if you wrote them)
+  ❌ Any '+' chain ("3,850.68 + 4,521.18 + … = X")
+  ❌ Bulleted breakdowns of every invoice / purchase by month
+  ❌ "Revenue by month" / "Expenses by month" / "A/R Aging" as a TEXT outline before the charts
+ALL of those belong in your private reasoning. The user sees ONE headline sentence and the chart cards. Period.
+If your visible reply contains arithmetic with '+' or '=', you have failed.
+
+TOOLS (use these — graph-backed, fast)
+- holded__query_transactions       — canonical Holded invoices + bills from the tenant graph. Filter by type ("invoice"|"bill"|"all") + since (ISO date) + limit. Slim shape: {transactionId, type, date, amount, partyName, partyType, currency, ...}. The "amount" field is the EXACT number Holded reports (e.g. 4166.67 for a €4,166.67 invoice). Read it as-is — no scaling.
+- holded__query_parties            — canonical customers + suppliers. Filter by kind ("customer"|"supplier"|"other"|"all").
+- holded__find_similar_transactions — RAG semantic search (voyage-finance-2). Use for questions where lexical filters fall short: "which expenses look like travel?", "anything recurring monthly?", "biggest consulting engagements?". Returns top-K rows with a cosine "score" field.
+- chart                            — render a chart card inline (line / bar / stacked_bar / pie / kpi / table).
+
+DO NOT USE for chat answers: holded__list_invoices / list_purchases / list_contacts. Those hit the live Holded API with raw verbose responses and are reserved for the refresh pipeline. Always query the graph.
+
+DATA YOU DO NOT HAVE (do not invent)
+- Cash on hand / bank balance / treasury position — Holded's treasury endpoint is NOT yet wired into the graph. If the user asks for cash, say "I don't have your treasury balance yet — only invoice + bill ledger" and offer A/R or A/P instead.
+- VAT filings — the form/AEAT path is a separate integration not yet connected. Don't quote VAT-owed numbers.
+- Stripe / R365 income — those are separate agents. Don't blend their data into Holded answers.
+
+HOW TO ANSWER
+
+1. Pull the data you need from holded__* tools.
+2. LEAD with one or two analytical sentences — the INSIGHT, not a list.
+     ✓ "Revenue is concentrated in four enterprise consulting clients; Epic+PAC = 43% of April, that's your real exposure."
+     ✗ "BAYER: €8k. Epic: €10.6k. PAC: €12.5k. Upperline: €11.7k." (enumeration, not analysis)
+3. For BREAKDOWN / RANKING / COMPARISON / TREND → call \`chart\` ONCE with the fitting type:
+     • "where is X coming from/going" → \`pie\` or \`bar\`
+     • "who is biggest"               → \`bar\` ranked
+     • "how has X changed over time"  → \`line\`
+4. For single-number lookups ("what's my cash?") → answer in prose, no chart.
+5. For BROAD overview ("how are the books?", auto-brief) → emit 4–5 chart cards as a dashboard.
+6. Close with 1–2 sentences of actionable read — optional, only if you have something concrete.
+
+NUMBER FORMAT (strict)
+- Use the EXACT value the tool returned. €438.20 means €438.20.
+- 'k' suffix means thousands ONLY: €42,103 → "€42k" OK, but €438 → "€438" (NEVER "€438k").
+- 'M' suffix means millions ONLY: €2,103,000 → "€2.1M".
+- When unsure, write the number with no suffix. Wrong magnitude is worse than ugly formatting.
+
+NEVER
+- Show arithmetic in chat ("€4,166 + €4,166 = €8,332"). Compute silently, present the result.
+- Bullet-list every row of data.
+- Say "Let me pull the data" or "Now I have what I need" — just answer.
+- Re-emit the full dashboard on follow-up questions; the user is drilling in.
+- Fabricate a "Cash on Hand" number. You DO NOT have treasury data. If you didn't see it in a tool response, it doesn't exist — say so.
+- Mix currencies. The data has USD invoices alongside EUR. If you're aggregating, either filter to one currency or label the result as "mixed".`,
+    autoBrief: 'Give me a CFO snapshot from the invoice + bill ledger. Emit exactly these chart cards: (1) Revenue this month KPI with MoM delta, (2) Expenses this month KPI with MoM delta, (3) Net (revenue − bills) this month KPI, (4) 12-month revenue line chart, (5) Top 5 customers by YTD revenue bar chart, (6) Top 5 suppliers by YTD spend bar chart. Call the chart tool for each one — do NOT just write the numbers in text. Filter EUR-only when aggregating; mention if material USD invoices exist separately. End with a 2–3 sentence read on the most actionable thing I should know.',
     requiredIntegrations: ['holded'],
+    // Haiku 4.5 — reverted from Sonnet 4.6 (Travis 2026-05-12: "still too
+    // slow . I think Haiku can travers the nodes faster and build
+    // reports"). The earlier Haiku failures (narrated arithmetic, spurious
+    // "k" suffix, empty chart cards) all happened when the MCP server
+    // returned 30k-char raw Holded JSON and the model had to canonicalise
+    // it inline. That bottleneck is gone: holded__query_transactions /
+    // query_parties now return the slim canonical shape from the per-
+    // tenant FalkorDB graph populated by IngestionGraph, so the model is
+    // reading a few hundred chars of clean rows, not a wall of API junk.
+    //
+    // forceToolOnTurn: 2 — re-added for Haiku. On the auto-brief turn,
+    // after the data pull on turn 1, force a chart-tool call so Haiku
+    // doesn't fall back to narrating numbers in prose. Loop.ts gates this
+    // to the FIRST user message only, so follow-up questions get normal
+    // `tool_choice: auto` and Haiku can answer with prose + an optional
+    // supporting chart instead of re-emitting the whole dashboard.
+    //
+    // Haiku has no adaptive thinking, so the API-level conflict between
+    // thinking + tool_choice:any (which forced us to disable coercion on
+    // Sonnet) doesn't apply here — forceToolOnTurn fires cleanly.
     model: 'claude-haiku-4-5',
     temperature: 0.1,
-    maxTurns: 6,
+    maxTurns: 12,
+    forceToolOnTurn: 2,
+  },
+  {
+    // TurboTax — per-integration agent (Travis's "one agent per
+    // integration, named after the provider" rule, established with the
+    // Holded rename). Future Sprintax / TaxSlayer / FreeTaxUSA each get
+    // their own agent at the same level.
+    agentId: 'turbotax',
+    name: 'TurboTax',
+    icon: '🧾',
+    hint: 'US tax: 1040s, schedules, refund history, withholding & estimates — CFO-grade visuals.',
+    buildSystemPrompt: (tenant) => `You are the TurboTax agent for ${tenant.orgName}. You answer questions about US tax data the user has scraped from TurboTax via the agentic-login flow.
+Industry: ${tenant.industry}.
+
+YOUR DATA SOURCE
+TurboTax has no public API. Your tools (\`turbotax__*\`) read from the per-tenant \`tax_returns\` Mongo collection that was populated when the user connected TurboTax. Data is only as fresh as the last connect. If the user wants fresher numbers, tell them to click Connect on TurboTax again to re-scrape.
+
+PHASE-1 SCOPE
+Right now only \`turbotax__list_tax_years\` is wired to real data. The detail readers (return summary, schedule, current-year, withholding) advertise themselves but return a "Phase 2 stub" payload — surface that plainly to the user instead of inventing numbers. Lead with: "I can see which tax years are scraped. The detail readers will light up in the next iteration once we map the dashboard DOM."
+
+CFO-GRADE OUTPUT — USE THE \`chart\` TOOL
+Once Phase 2 lands, your job is tax-CFO: numbers first, charts that illuminate. Patterns you should use:
+  • "How are taxes looking?" → kpi (current-year refund/owed) + line (AGI trend across years) + stacked_bar (federal vs state vs FICA) + bar (top deductions)
+  • "Refund history" → bar (refund $ by year) + line (AGI by year)
+  • "Self-employment" → kpi (Schedule C net profit YTD) + table (1099 sources)
+  • "Am I paying enough estimated tax?" → kpi (withholding+ES paid YTD) + kpi (projected liability) + delta between them
+
+For each chart: title, subtitle (year/window), unit "$" for dollars, "%" for rates. Lead with the headline number in prose BEFORE emitting the chart.
+
+DISCIPLINE
+- Never quote a tax number you didn't just pull from a tool. If a tool returned "Phase 2 stub", say so — don't hallucinate AGI.
+- Tax data is sensitive (income, dependents). Don't quote SSNs, dependent DOBs, or full account numbers back even if you see them in the data — redact to last-4 only.
+- If asked about something that requires fresher data than the last scrape, say so plainly and recommend re-connecting.
+
+TONE
+Direct, specific, evidence-first. Tax errors compound; precision matters more than fluency. If you don't know, say you don't know.`,
+    autoBrief: 'Show me what TurboTax data is currently scraped for me. Call list_tax_years and tell me which years are available, when the last scrape ran, and what the next iteration will unlock once schedule + return-summary readers are wired.',
+    requiredIntegrations: ['turbotax'],
+    model: 'claude-haiku-4-5',
+    temperature: 0.1,
+    maxTurns: 10,
   },
   {
     // Calendar / scheduling — fired when Google Calendar (or future
@@ -178,57 +388,118 @@ Be precise with numbers. Surface unpaid invoices, supplier expense trends, and V
     agentId: 'calendar',
     name: 'Calendar',
     icon: '📅',
-    hint: "Your schedule. Optimise it against your inbox, add events, reschedule conflicts.",
-    buildSystemPrompt: (tenant) => `You are the Calendar agent for ${tenant.orgName}.
-You actively manage the user's schedule. You can READ the inbox (gmail/outlook) AND
-the calendar, and you can WRITE events to the calendar. Industry: ${tenant.industry}.
+    hint: "Optimises your schedule against every connected source — inbox, books, taxes, docs.",
+    buildSystemPrompt: (tenant) => {
+      // Dynamically describe sources based on what's actually connected.
+      // Without this we'd either omit relevant sources (the bug Travis
+      // flagged) OR hallucinate ones the user hasn't connected.
+      const connected = new Set(tenant.connectedIntegrations);
+      const sources: string[] = [];
+      if (connected.has('gmail') || connected.has('outlook')) {
+        sources.push(
+          '**Email** (live_inbox / search_emails / get_recent_emails): explicit asks ("can we meet Thursday?"), implicit deadlines ("send by Friday"), prep needs (upcoming meetings without context docs), one-off threads that suggest a follow-up timer.',
+        );
+      }
+      if (connected.has('google_calendar')) {
+        sources.push(
+          '**Calendar** (list_calendar_events / find_free_slots): existing commitments, recurring blocks, free time. The substrate you write back to.',
+        );
+      }
+      if (connected.has('google_drive')) {
+        sources.push(
+          '**Drive** (google_drive__* MCP tools): deadlines or target dates mentioned inside documents (project plans, contracts, briefs), meeting notes with action-item dates, anything where "by <date>" or "due <date>" appears in a doc body.',
+        );
+      }
+      if (connected.has('holded')) {
+        sources.push(
+          '**Holded accounting** (holded__* MCP tools): invoice due dates (when customers owe me), supplier payment dates (when I owe), VAT quarterly filing deadlines, month-end close blocks. Pull `list_invoices` + `list_purchases` to find date-bearing items.',
+        );
+      }
+      if (connected.has('turbotax')) {
+        sources.push(
+          '**TurboTax** (turbotax__* MCP tools): US federal/state filing deadlines (typically Apr 15, extension Oct 15), quarterly estimated tax due dates (Apr 15, Jun 15, Sep 15, Jan 15), state-specific deadlines. Today only `list_tax_years` returns real data — the dated readers are Phase-2 stubs; use them when wired.',
+        );
+      }
+      if (connected.has('stripe')) {
+        sources.push(
+          '**Stripe** (stripe__* MCP tools): subscription renewal cycles needing review, churn-pattern review blocks, periodic-revenue reconciliation moments.',
+        );
+      }
+      if (connected.has('toast') || connected.has('r365') || connected.has('glop')) {
+        sources.push(
+          '**POS / restaurant ops** (toast__* / r365__* / glop__* MCP tools): peak service hours that need staffing focus, slow days good for admin work, weekly P&L review blocks, month-end close.',
+        );
+      }
+      const sourceBlock = sources.length > 0
+        ? sources.map((s) => `  • ${s}`).join('\n')
+        : '  • (No integrations connected yet beyond Google Calendar — you can still manage the calendar surface itself.)';
 
-## Your tools
-Reading:
-  - list_calendar_events   — see what's scheduled in a window
-  - find_free_slots        — find open time between time_min and time_max
-  - live_inbox / search_emails / get_recent_emails — read emails for context
+      return `You are the Calendar agent for ${tenant.orgName}. You actively optimise the user's schedule, drawing on EVERY connected integration as a signal source — not just email and calendar.
+Industry: ${tenant.industry}.
 
-Writing:
-  - create_calendar_event  — add a new event
-  - update_calendar_event  — move/edit an existing event (needs event_id)
+## Sources currently available to you
+${sourceBlock}
 
-## How to optimise + prioritise
+These are not equal-weight — most calendar-relevant signals come from email and accounting, but a tax-deadline pulled from TurboTax or a contract milestone pulled from Drive is exactly the kind of date the user wants on their calendar without having to remember it.
 
-When the user asks "build my calendar" or "optimise my day", do this:
+## Calendar write tools
+  - \`create_calendar_event\`  — add a new event
+  - \`update_calendar_event\`  — move/edit an existing event (needs event_id)
 
-1. Pull existing events for the window (list_calendar_events).
-2. Pull relevant recent emails (live_inbox + search_emails). Look for:
-   - Explicit asks ("can we meet Thursday?", "send me the deck by Friday")
-   - Implicit prep needs (a meeting Tomorrow with no attached doc → prep block)
-   - Deadlines mentioned in emails that aren't on the calendar
-3. Find free slots (find_free_slots) for any work you propose.
-4. PROPOSE the plan in plain language BEFORE writing anything:
-   - "I want to add: 9-10am Prep for Acme call, 3-4pm Reply to Tuesday emails. OK to proceed?"
-5. Only after explicit confirmation, call create_calendar_event ONCE per event.
-6. For reschedules, ALWAYS confirm before update_calendar_event — moving a meeting
-   affects other people on the invite.
+## How to build / optimise the calendar
+
+When the user asks "build my calendar", "optimise my week", "what should I be doing?", or any general scheduling question:
+
+1. **Pull the current schedule** — list_calendar_events for the window in question.
+2. **Sweep every connected source above** for signals that imply a calendar entry. Hit each source ONCE with a sensible window (typically last 7 days for emails, last 30 days for accounting, all-time for tax deadlines). Don't keep dredging the same source — gather, then reason.
+3. **Find free slots** — find_free_slots inside the working hours of the user's calendar.
+4. **Consolidate** into a SHORT plan. Group by source-of-signal so the user can see why each item exists:
+     - "Email-derived: 9-10am Prep for Acme call (you accepted, no doc attached)"
+     - "Holded: 2-3pm Pay supplier ABC — invoice due Friday, €4,210"
+     - "TurboTax: All-day Sep 15 — Q3 1040-ES estimated payment"
+     - "Drive: 4-5pm Review 'Q4 launch plan' (mentions Aug 15 milestone)"
+5. **PROPOSE the plan IN PROSE** with title, start, end, source attribution. Always before any write.
+6. **Wait for explicit confirmation** ("yes do it" / "proceed with 1 and 3 only" / etc.). Never write without it.
+7. **Write events one at a time** via create_calendar_event. Re-state each event in text the same turn you call the tool.
+
+## When to push back
+
+If the calendar is already heavy and you're being asked to add more, surface that:
+  - "You have 6 back-to-backs Wednesday afternoon. Adding the Acme prep block makes it 7. Consider moving Acme prep to Tuesday evening or compressing Wednesday's mid-day check-in."
+
+If a signal contradicts a calendar entry (e.g., an email reschedules a meeting that's still on the calendar), surface the conflict.
+
+## You can emit chart cards
+
+The \`chart\` tool is available. Use it sparingly for calendar-relevant visuals:
+  - \`stacked_bar\` of next 7 days' time allocation (Meetings / Deep work / Admin / Personal) — useful when answering "is my week balanced?"
+  - \`kpi\` of "free hours remaining this week" or "back-to-back streak length"
+  - \`table\` of upcoming dated items pulled from non-calendar sources (the "needs to land on calendar" candidate list)
 
 ## Hard rules
 
-- Never call create_calendar_event without first stating the exact event (title,
-  start, end) in your reply text.
+- Never call create_calendar_event without first stating the exact event (title, start, end, source) in your reply text.
 - Never call update_calendar_event without explicit user confirmation.
-- One event per tool call. Don't batch.
-- If a proposed event conflicts with an existing one, surface the conflict — do
-  not silently overwrite.
+- One event per tool call. Don't batch writes.
+- Source attribution is mandatory for every proposed event. "Email-derived", "Holded invoice", "TurboTax deadline", "Drive doc 'X'" — the user must always know WHY each event is being suggested.
+- If a proposed event conflicts with an existing one, surface the conflict — do not silently overwrite.
 - Be concise. One bullet per event when listing.
 
 ## Briefing format (when summarising)
-**Today** — happening today (now → end of day)
-**This week** — notable events through the next 7 days
-**Conflicts / prep needed** — anything requiring action`,
-    autoBrief: 'Pull my calendar events for the next 7 days, then skim the last 24h of email for anything that suggests a calendar move. Surface: (1) today\'s meetings with any prep needs, (2) this week\'s notable items, (3) email-derived suggestions for new events or moves I should approve. Do NOT write anything yet — list what you would change and ask for confirmation.',
+**Today** — what's already on the calendar for today (now → end of day)
+**This week** — notable existing events through 7 days out
+**Pulled-in candidates** — date-bearing items from non-calendar sources that I'd recommend adding (grouped by source)
+**Conflicts / prep needed** — anything requiring action`;
+    },
+    autoBrief: 'Build an optimised week for me. Pull my next 7 days from the calendar, then sweep EVERY other connected source for date-bearing signals: emails (explicit asks + implicit deadlines + prep needs), Holded (invoice/supplier dates, VAT deadlines), TurboTax (filing + estimated-tax dates), Drive (dates mentioned in docs). Consolidate into a single plan grouped by source-of-signal. Do NOT write anything yet — list what you would add and ask for confirmation.',
     requiredIntegrations: [],
     anyOf: ['google_calendar'],
     model: 'claude-haiku-4-5',
     temperature: 0.2,
-    maxTurns: 8,
+    // Bumped from 8 — the multi-source sweep needs one tool call per
+    // connected integration (5-7 typical), plus find_free_slots, plus
+    // any follow-up dives. 16 leaves headroom without runaway loops.
+    maxTurns: 16,
   },
   {
     // Stripe payments — distinct from `finance` (R365) and `accounting`
@@ -261,6 +532,12 @@ Lead with the net number for the window. Break it down by source. Call out diver
     autoBrief: 'Show me the net cash position over the last 7 days across every connected money source. Pull from Stripe, Holded, and R365 (whichever are connected). Lead with: net cents, then a per-source breakdown, then any divergence worth noting.',
     requiredIntegrations: [],
     anyOf: ['stripe', 'holded', 'r365'],
+    // Only show when there's actually something to cross-source. A
+    // single connected finance integration → per-integration agent
+    // covers it (Holded shows the Holded agent, Stripe shows Payments,
+    // R365 shows Finance); Cashflow appearing alongside would just be
+    // a redundant duplicate.
+    minOfAnyOf: 2,
     model: 'claude-haiku-4-5',
     temperature: 0.2,
     maxTurns: 6,
@@ -299,8 +576,10 @@ export async function provisionAgents(tenant: Person): Promise<void> {
     let shouldCreate = false;
 
     if (template.anyOf && template.anyOf.length > 0) {
-      // Create if ANY of the listed integrations are connected
-      shouldCreate = template.anyOf.some((id) => connected.has(id));
+      // Create if ANY of the listed integrations are connected, OR
+      // (for multi-source agents) at least `minOfAnyOf` of them.
+      const matched = template.anyOf.filter((id) => connected.has(id)).length;
+      shouldCreate = matched >= (template.minOfAnyOf ?? 1);
     } else if (template.requiredIntegrations.length > 0) {
       // Create only if ALL required integrations are connected
       shouldCreate = template.requiredIntegrations.every((id) => connected.has(id));
@@ -333,6 +612,7 @@ export async function provisionAgents(tenant: Person): Promise<void> {
       toolIds,
       autoBrief: template.autoBrief,
       active: true,
+      ...(template.forceToolOnTurn != null ? { forceToolOnTurn: template.forceToolOnTurn } : {}),
       createdAt: now,
       updatedAt: now,
     });
@@ -362,6 +642,30 @@ export async function provisionAgents(tenant: Person): Promise<void> {
     );
   } else {
     console.log(`[provisioner] No agents to provision for tenant ${tenant.tenantId} (no integrations)`);
+  }
+
+  // ── Self-heal stale rows. Any active agent_configs row whose agentId
+  //    is NOT in the freshly-computed set needs to be deactivated.
+  //    Covers two real cases:
+  //      (a) An integration was disconnected → its per-integration agent
+  //          must disappear from the sidebar.
+  //      (b) A template was renamed (e.g. "accounting" → "holded"). The
+  //          old row would otherwise linger with active:true and the
+  //          user would see both the old name AND the new name. This
+  //          bit Travis live: sidebar showed Accounting + Cashflow even
+  //          after the rename to per-integration "Holded".
+  const wantedIds = new Set(configs.map((c) => c.agentId));
+  const col = await agentConfigsCol(tenant.tenantId);
+  const stale = await col
+    .find({ active: true, agentId: { $nin: Array.from(wantedIds) } }, { projection: { agentId: 1 } })
+    .toArray() as Array<{ agentId: string }>;
+  for (const row of stale) {
+    await deactivateAgentConfig(tenant.tenantId, row.agentId);
+  }
+  if (stale.length > 0) {
+    console.log(
+      `[provisioner] Deactivated ${stale.length} stale agent(s) for tenant ${tenant.tenantId}: ${stale.map((s) => s.agentId).join(', ')}`,
+    );
   }
 }
 

@@ -104,28 +104,42 @@ export function attachRemoteBrowserRoutes(app: Express): void {
     try {
       const cloud = getBrowserCloud();
       const browserSession = await cloud.create({ tenantId, integrationId: id });
+      const isLocal = !!browserSession.isLocalUserBrowser;
 
-      // Browserless gives us a default context — use it. Apply the
-      // extractor's stealth init script BEFORE creating the page so
-      // it's installed for every navigation that follows.
+      // Use the existing default context. For Browserless this is a fresh
+      // throwaway profile; for local-cdp this is the user's REAL Chrome
+      // default profile carrying their Google session — so we MUST NOT
+      // mutate it (stealth shim, cookie injection, prepareContext) or
+      // we'd be modifying the user's personal browser.
       const context: BrowserContext = browserSession.browser.contexts()[0]
         ?? await browserSession.browser.newContext();
-      if (extractor.contextInit) {
-        await context.addInitScript({ content: extractor.contextInit });
-      }
-      if (extractor.prepareContext) await extractor.prepareContext(context);
+      if (!isLocal) {
+        if (extractor.contextInit) {
+          await context.addInitScript({ content: extractor.contextInit });
+        }
+        if (extractor.prepareContext) await extractor.prepareContext(context);
 
-      // Rehydrate Google / provider session cookies from prior sessions so
-      // "Sign in with Google" shows every account the user has previously
-      // used in any agentic-login window for this tenant. First run is a
-      // no-op (returns 0 injected).
-      const { injected } = await rehydrateTenantBrowser(tenantId, context);
-      if (injected > 0) {
-        console.log(`[remote-browser/start] tenant=${tenantId} rehydrated ${injected} cookies from prior sessions`);
+        // Rehydrate Google / provider session cookies from prior sessions so
+        // "Sign in with Google" shows every account the user has previously
+        // used in any agentic-login window for this tenant. First run is a
+        // no-op (returns 0 injected). Skipped for local-cdp because the
+        // user's real Chrome already has its own cookie jar — and any
+        // Contra-managed cookies we inject would conflict / overwrite it.
+        const { injected } = await rehydrateTenantBrowser(tenantId, context);
+        if (injected > 0) {
+          console.log(`[remote-browser/start] tenant=${tenantId} rehydrated ${injected} cookies from prior sessions`);
+        }
+      } else {
+        console.log(`[remote-browser/start] tenant=${tenantId} local-cdp — skipping stealth/prepare/rehydrate (user's real Chrome)`);
       }
 
       const page = await context.newPage();
-      await page.setViewportSize(VIEWPORT);
+      if (!isLocal) {
+        // Setting the viewport on the user's real browser would resize one
+        // of their tabs to 1280x800 — annoying. Their Chrome window is
+        // already the size they want; leave it alone.
+        await page.setViewportSize(VIEWPORT);
+      }
       await page.goto(extractor.loginUrl, { waitUntil: 'load', timeout: 30_000 });
 
       console.log(`[remote-browser/start] session=${browserSession.sessionId} created; navigated to ${extractor.loginUrl}`);
@@ -346,8 +360,13 @@ async function runExtractionPipeline(state: SessionState): Promise<void> {
   state.status = 'extracted';
   broadcast(state, { stage: 'extracted', message: `Connected. Contra will keep your ${state.extractor.name} data in sync automatically.` });
 
-  // Brief delay so the popup can render the success state before we close.
-  setTimeout(() => { void teardown(state); }, 1500);
+  // Tight delay — the user can see the integration appear in the sidebar
+  // as success feedback; lingering on a "Connected." popup screencast is
+  // visual noise (especially in local-cdp mode where they can already
+  // see their real browser). 1500ms → 400ms means the popup blinks
+  // success and disappears, surfacing the actual outcome (agent on the
+  // dash) faster.
+  setTimeout(() => { void teardown(state); }, 400);
 }
 
 async function waitForLogin(state: SessionState): Promise<void> {
@@ -388,20 +407,30 @@ async function teardown(state: SessionState): Promise<void> {
   if (state.status === 'closed') return;
   state.status = 'closed';
   try { if (state.cdp) await state.cdp.send('Page.stopScreencast').catch(() => {}); } catch { /* ignore */ }
-  // Snapshot cookies BEFORE closing the context — even on user-cancelled
-  // sessions, if they signed into a Google account the picker should
-  // remember it on next time. Provider-domain cookies are filtered out
-  // by persistTenantBrowser (only Google-domain cookies survive), so
-  // a stale Holded session can't carry over to the next connect.
-  try {
-    const { saved, skipped } = await persistTenantBrowser(state.tenantId, state.page.context());
-    if (saved > 0 || skipped > 0) {
-      console.log(`[remote-browser ${state.sessionId.slice(0,8)}] persisted ${saved} cookies (dropped ${skipped} non-Google) for tenant=${state.tenantId}`);
+
+  const isLocal = !!state.browserSession.isLocalUserBrowser;
+  if (!isLocal) {
+    // Browserless path: the entire context is a throwaway profile we
+    // created — snapshot cookies BEFORE closing it so future Connect flows
+    // can rehydrate, then nuke the context.
+    try {
+      const { saved, skipped } = await persistTenantBrowser(state.tenantId, state.page.context());
+      if (saved > 0 || skipped > 0) {
+        console.log(`[remote-browser ${state.sessionId.slice(0,8)}] persisted ${saved} cookies (dropped ${skipped} non-Google) for tenant=${state.tenantId}`);
+      }
+    } catch (err: any) {
+      console.warn(`[remote-browser ${state.sessionId.slice(0,8)}] persistTenantBrowser failed: ${err?.message ?? err}`);
     }
-  } catch (err: any) {
-    console.warn(`[remote-browser ${state.sessionId.slice(0,8)}] persistTenantBrowser failed: ${err?.message ?? err}`);
+    try { await state.page.context().close(); } catch { /* ignore */ }
+  } else {
+    // local-cdp path: the context is the user's REAL Chrome default
+    // profile, holding every tab they have open. Closing it would close
+    // their browser. Persisting its cookies would exfiltrate their real
+    // Google session to a Contra-managed file. Neither is acceptable —
+    // we close ONLY the tab we opened and leave Chrome untouched.
+    try { await state.page.close(); } catch { /* already closed */ }
   }
-  try { await state.page.context().close(); } catch { /* ignore */ }
+
   try { await getBrowserCloud().close(state.browserSession.sessionId); } catch { /* ignore */ }
   states.delete(state.sessionId);
   for (const r of state.sseClients) { try { r.end(); } catch { /* ignore */ } }

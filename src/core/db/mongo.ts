@@ -97,6 +97,38 @@ export async function emailsCol(tenantId: string): Promise<Collection<Record<str
   return (await tenantDb(tenantId)).collection('emails');
 }
 
+/**
+ * Per-tenant TurboTax / tax-return store. One row per
+ * (tenantId, source, kind[, year]). Phase 1 stores
+ * `kind: 'agentic_login_snapshot'` rows from the LangGraph; Phase 2 will
+ * add per-year `kind: 'return_summary'`, `kind: 'schedule_detail'` etc.
+ *
+ * Sensitive data — tax data contains income, dependents, employer
+ * identifiers. For multi-tenant production, field-level encryption is a
+ * P0 follow-up; for the current single-operator local deployment the
+ * Mongo volume's at-rest protection is the same tier as
+ * integration_credentials and emails.
+ */
+export async function taxReturnsCol(tenantId: string): Promise<Collection<Record<string, any>>> {
+  return (await tenantDb(tenantId)).collection('tax_returns');
+}
+
+/**
+ * Per-tenant agent-chat conversations. ONE document per
+ * (tenantId, agentId, conversationId='default'). Each message carries a
+ * 512-dim voyage-3-lite embedding so older turns can be retrieved by
+ * semantic similarity when the raw history grows past the window we
+ * inline into context. See src/core/conversations/store.ts for read/
+ * append/RAG-retrieve helpers.
+ *
+ * Per-tenant DB isolation is the foundation — every conversation lives
+ * inside `contra_<tenantId>`, never crossable from another tenant by
+ * construction.
+ */
+export async function agentConversationsCol(tenantId: string): Promise<Collection<Record<string, any>>> {
+  return (await tenantDb(tenantId)).collection('agent_conversations');
+}
+
 export async function getTenantDb(tenantId: string) {
   return tenantDb(tenantId);
 }

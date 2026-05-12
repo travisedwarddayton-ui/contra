@@ -151,6 +151,18 @@ export async function scheduleRecurring(
 /**
  * Drain all jobs (active + waiting + scheduled) for a tenant on a queue.
  * Used when an integration is disconnected or a tenant is deleted.
+ *
+ * Ordering matters in BullMQ v5+: scheduler-owned child jobs (id pattern
+ * `repeat:<hash>:<timestamp>`) refuse direct `job.remove()` and throw
+ * "belongs to a job scheduler and cannot be removed directly". The fix
+ * is to:
+ *   1. Remove the repeatable scheduler entries FIRST — this stops the
+ *      scheduler from spawning new children.
+ *   2. Then walk waiting/delayed/paused jobs and remove them. Already-
+ *      spawned scheduler children are tagged with `repeatJobKey` (a
+ *      BullMQ field set by the scheduler) — we skip those rather than
+ *      try/catch on the underlying error, because that error path is
+ *      version-fragile and would silently swallow other failures.
  */
 export async function drainQueueForTenant(
   tenantId: TenantId,
@@ -159,16 +171,8 @@ export async function drainQueueForTenant(
 ): Promise<number> {
   const q = getQueue(tenantId, queueName);
   let removed = 0;
-  for (const state of ['waiting', 'delayed', 'paused'] as const) {
-    const jobs = await q.getJobs([state]);
-    for (const job of jobs) {
-      const payload = job.data as BaseJobPayload | undefined;
-      if (filter && payload && !filter(payload)) continue;
-      await job.remove();
-      removed += 1;
-    }
-  }
-  // Repeatable jobs need their own removal path
+
+  // Step 1 — kill the schedulers so no more children spawn.
   const repeatable = await q.getRepeatableJobs();
   for (const r of repeatable) {
     if (filter) {
@@ -179,6 +183,28 @@ export async function drainQueueForTenant(
     await q.removeRepeatableByKey(r.key);
     removed += 1;
   }
+
+  // Step 2 — walk pending jobs and remove ones we own. Scheduler-spawned
+  // children are immutable individually; we skip them here. They become
+  // garbage once their scheduler is gone and BullMQ will reap them on
+  // its own cadence (removeOnComplete / removeOnFail bounds were set at
+  // scheduleRecurring time).
+  for (const state of ['waiting', 'delayed', 'paused'] as const) {
+    const jobs = await q.getJobs([state]);
+    for (const job of jobs) {
+      const payload = job.data as BaseJobPayload | undefined;
+      if (filter && payload && !filter(payload)) continue;
+      // BullMQ v5 marks scheduler children with repeatJobKey on the job
+      // options; older versions used `job.id?.startsWith('repeat:')`.
+      // Check both to stay compatible.
+      const opts = job.opts as { repeatJobKey?: string } | undefined;
+      const isSchedulerChild = !!opts?.repeatJobKey || (typeof job.id === 'string' && job.id.startsWith('repeat:'));
+      if (isSchedulerChild) continue;
+      await job.remove();
+      removed += 1;
+    }
+  }
+
   return removed;
 }
 

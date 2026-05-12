@@ -7,15 +7,45 @@ import http from 'node:http';
 import { fileURLToPath } from 'url';
 import { setBrowserCloudProvider } from './core/browser-cloud/index.js';
 import { browserlessProvider } from './core/browser-cloud/browserless.js';
+import { localCdpProvider } from './core/browser-cloud/local-cdp.js';
 import {
   attachRemoteBrowserRoutes,
   attachRemoteBrowserWs,
 } from './server/remote-browser.js';
 import { attachDocumentChatRoutes } from './server/document-chat.js';
 import { attachCalendarViewRoutes } from './server/calendar-view.js';
+import {
+  loadConversation,
+  appendTurnPair,
+  clearConversation,
+  retrieveRelevantHistory,
+  formatRagBlock,
+  RAW_WINDOW,
+} from './core/conversations/store.js';
+import {
+  getIngestionState,
+  describeIngestionForAgentPrompt,
+} from './core/integrations/ingestion-status.js';
+
+/**
+ * Map a per-integration agent's agentId → the integration whose
+ * ingestion status its answers depend on. Multi-source agents (Insights,
+ * Calendar, master) return null because their data spans many graphs
+ * — those agents don't get an ingestion-status block in their prompt.
+ */
+function agentToIntegrationId(agentId: string): string | null {
+  switch (agentId) {
+    case 'holded':         return 'holded';
+    case 'turbotax':       return 'turbotax';
+    case 'google_drive':   return 'google_drive';
+    case 'email':          return 'gmail';     // most users' primary inbox
+    default:               return null;
+  }
+}
 import { registerExtractor } from './core/agentic-login/index.js';
 import { holdedExtractor } from './core/agentic-login/holded.js';
 import { toastExtractor }  from './core/agentic-login/toast.js';
+import { turbotaxExtractor } from './core/agentic-login/turbotax.js';
 
 import { ensureIndexes, getSystemMongoUri } from './core/db/mongo.js';
 import {
@@ -49,6 +79,7 @@ import * as outlookAgent from './agents/outlook/graph.js';
 import * as toastAgent   from './agents/toast/graph.js';
 import * as gcalAgent    from './agents/google-calendar/graph.js';
 import * as gdriveAgent  from './agents/google-drive/graph.js';
+import * as turbotaxAgent from './agents/turbotax/graph.js';
 import {
   enqueueJob,
   scheduleRecurring,
@@ -890,6 +921,13 @@ app.delete('/api/integrations/:id', requireAuthApi, async (req, res) => {
     } else if (id === 'google_calendar') {
       await drainQueueForTenant(branded, QUEUE_REFRESH, (p) => p.integrationId === 'google_calendar');
       await gcalAgent.invokeDisconnect(branded);
+    } else if (id === 'turbotax') {
+      // No recurring refresh job to drain — TurboTax connect path does
+      // not schedule one (see src/core/agentic-login/turbotax.ts). We
+      // still pass through drainQueueForTenant defensively in case a
+      // future phase adds one and an old enqueued job lingered.
+      await drainQueueForTenant(branded, QUEUE_REFRESH, (p) => p.integrationId === 'turbotax');
+      await turbotaxAgent.invokeDisconnect(branded);
     }
     // Delete encrypted credentials if any, then drop the integration record
     await deleteCredentials(tenantId, id);
@@ -1114,10 +1152,16 @@ app.get('/api/agents', requireAuthApi, async (req, res) => {
 
 app.post('/api/chat', requireAuthApi, async (req, res) => {
   const { tenantId, personId } = req.session.user!;
-  const { message, agentId, history = [] } = req.body as {
+  const { message, agentId, ephemeral } = req.body as {
     message: string;
     agentId: string;
-    history?: Array<{ role: string; content: string }>;
+    /**
+     * Ephemeral chat — one-shot, do NOT persist to agent_conversations
+     * and do NOT pull saved history. Used by side-quests like the
+     * email-reply drafter that uses the agent's tool surface for a
+     * generation but isn't part of the user's actual chat thread.
+     */
+    ephemeral?: boolean;
   };
 
   if (!message || !agentId) {
@@ -1134,6 +1178,13 @@ app.post('/api/chat', requireAuthApi, async (req, res) => {
   const send = (event: object) => {
     res.write(`data: ${JSON.stringify(event)}\n\n`);
   };
+
+  // Captured for the post-stream persistence step. The runAgentStream
+  // contract emits `done` with full_text; we mirror it here so we can
+  // append the turn pair AFTER the stream ends but BEFORE we end the
+  // response — the client expects the connection to stay open through
+  // 'done', then close.
+  let fullAssistantText = '';
 
   try {
     const agentConfig = await getAgentConfig(tenantId, agentId);
@@ -1154,15 +1205,112 @@ app.post('/api/chat', requireAuthApi, async (req, res) => {
       discoverTenantMcpTools(tenantId as any).catch(() => []),
     ]);
     const tools = [...handCoded, ...mcp];
-    console.log(`[api/chat] ${agentId}:${tenantId} — ${handCoded.length} hand-coded + ${mcp.length} MCP tool(s)`);
 
-    await runAgentStream(agentConfig, tools, message, history, tenantId, personId, send);
+    // ── Conversation memory (Phase 1: persistence + RAG) ───────────────
+    // The client no longer sends `history` — server owns it. We:
+    //   1. Load the full persisted history for (tenant, agent)
+    //   2. Take the RAW_WINDOW tail as direct context
+    //   3. RAG-retrieve top-K relevant older messages and inject them
+    //      into the system prompt (formatted as "Relevant earlier
+    //      context"). When the conversation is short (<=RAW_WINDOW)
+    //      this is a no-op — full history fits in raw.
+    //   4. After streaming, embed + append the turn pair.
+    //
+    // Ephemeral path bypasses both load and append — used for
+    // side-quests (email-reply drafter, etc.) that share the agent's
+    // tool surface but don't belong in the user's chat thread.
+    const persistedHistory = ephemeral ? [] : await loadConversation(tenantId, agentId);
+    const rawHistory = persistedHistory.slice(-RAW_WINDOW);
+    const ragBlock = !ephemeral && persistedHistory.length > RAW_WINDOW
+      ? formatRagBlock(await retrieveRelevantHistory(tenantId, agentId, message, RAW_WINDOW))
+      : '';
+
+    // Ingestion-status awareness — append a short status block to the
+    // system prompt so the agent knows whether the graph it's about to
+    // query is fully populated, summary-only, still pending, or failed.
+    // Per Travis's directive, ingestion is non-blocking, so agents must
+    // be honest about what they can answer right now.
+    // Agent→integration mapping is direct (Holded agent → 'holded'
+    // integration). For agents that span multiple integrations (Insights,
+    // Calendar) the status block is omitted — those agents read across
+    // tools and don't have a single source of truth.
+    const integrationIdForAgent = agentToIntegrationId(agentId);
+    let ingestionBlock = '';
+    if (integrationIdForAgent) {
+      const state = await getIngestionState(tenantId, integrationIdForAgent);
+      ingestionBlock = describeIngestionForAgentPrompt(state);
+    }
+
+    const promptExtras = [ragBlock, ingestionBlock].filter(Boolean).join('\n\n');
+    const augmentedAgentConfig = promptExtras
+      ? { ...agentConfig, systemPrompt: `${agentConfig.systemPrompt}\n\n${promptExtras}` }
+      : agentConfig;
+
+    console.log(`[api/chat] ${agentId}:${tenantId} — ${handCoded.length}+${mcp.length} tool(s); ${ephemeral ? 'ephemeral' : `history=${persistedHistory.length} (raw=${rawHistory.length}, rag=${ragBlock ? 'yes' : 'no'})`}`);
+
+    // Wrap `send` so we capture the final text for persistence on
+    // 'done'. Stream events still flow to the client unchanged.
+    const sendAndCapture = (event: any) => {
+      if (event && event.type === 'done' && typeof event.full_text === 'string') {
+        fullAssistantText = event.full_text;
+      }
+      send(event);
+    };
+
+    await runAgentStream(augmentedAgentConfig, tools, message, rawHistory, tenantId, personId, sendAndCapture);
+
+    // ── Persist the turn pair AFTER stream completes. Errors here are
+    //    non-fatal: the user already saw the reply; we log + continue.
+    //    Ephemeral path skips persistence entirely.
+    if (!ephemeral && fullAssistantText.length > 0) {
+      try { await appendTurnPair(tenantId, agentId, message, fullAssistantText); }
+      catch (err: any) { console.error('[api/chat] persist turn pair failed:', err?.message ?? err); }
+    }
   } catch (err: any) {
-    console.error('[api/chat]', err.message);
-    send({ type: 'error', message: 'Chat failed' });
+    // Propagate the real Anthropic / runtime error message to the UI
+    // — generic "Chat failed" forced users to read server logs to
+    // know if it was credits / temperature / hung stream / tool
+    // failure. Anthropic SDK errors carry a `status` and structured
+    // body; we surface the cleanest available message.
+    const realMsg = err?.error?.error?.message
+      ?? err?.error?.message
+      ?? err?.message
+      ?? 'Chat failed (unknown error)';
+    const isAbort = err?.name === 'AbortError' || /aborted/i.test(realMsg);
+    console.error('[api/chat]', realMsg);
+    send({ type: 'error', message: isAbort
+      ? 'Chat timed out — the model took longer than 90s on a single turn. Try again, or simplify the question.'
+      : `Chat failed: ${realMsg}`,
+    });
   }
 
   res.end();
+});
+
+// ── Conversation history endpoints ─────────────────────────────────────────
+// GET — load saved history when the user opens an agent panel.
+// DELETE — "new chat" affordance: clear the conversation entirely.
+
+app.get('/api/agents/:agentId/history', requireAuthApi, async (req, res) => {
+  const { tenantId } = req.session.user!;
+  try {
+    const history = await loadConversation(tenantId, req.params.agentId);
+    res.json({ messages: history });
+  } catch (err: any) {
+    console.error('[api/agents/:id/history GET]', err.message);
+    res.status(500).json({ error: 'Failed to load conversation history' });
+  }
+});
+
+app.delete('/api/agents/:agentId/history', requireAuthApi, async (req, res) => {
+  const { tenantId } = req.session.user!;
+  try {
+    await clearConversation(tenantId, req.params.agentId);
+    res.json({ ok: true });
+  } catch (err: any) {
+    console.error('[api/agents/:id/history DELETE]', err.message);
+    res.status(500).json({ error: 'Failed to clear conversation history' });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1282,13 +1430,26 @@ async function start() {
     await ensureIndexes();
     await ensureAllTenantsInitialized();
     await bootstrapAllTenantWorkers(personsCol);
-    setBrowserCloudProvider(browserlessProvider);
+    // Browser source selection. local-cdp connects to the user's real,
+    // locally-running Chrome (via --remote-debugging-port=9222 on the host),
+    // which carries their existing Google session so SSO logins are
+    // one-click and no provider re-login is required. Browserless is the
+    // historical default and used when the user hasn't set up the local
+    // launcher. See src/core/browser-cloud/local-cdp.ts for safety notes.
+    const browserSource = (process.env.BROWSER_SOURCE ?? 'browserless').toLowerCase();
+    if (browserSource === 'local-cdp') {
+      console.log('[contra] BROWSER_SOURCE=local-cdp — attaching to user Chrome via CDP');
+      setBrowserCloudProvider(localCdpProvider);
+    } else {
+      setBrowserCloudProvider(browserlessProvider);
+    }
     // Register agentic-login extractors. Each provider that doesn't have
     // OAuth (Stripe / Gmail / etc. don't need this — they OAuth directly)
     // ships a module here. The wizard checks the catalog's `agenticLogin`
     // flag to decide whether to use this flow vs OAuth/credentials.
     registerExtractor(holdedExtractor);
     registerExtractor(toastExtractor);
+    registerExtractor(turbotaxExtractor);
     // Reconcile MCP server registrations against the truth in Mongo.
     // mcporter.json on disk can drift (fresh container, lost volume,
     // manual reset); this rebuilds entries for every connected integration
