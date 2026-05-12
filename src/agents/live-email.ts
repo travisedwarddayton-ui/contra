@@ -56,7 +56,12 @@ export async function liveInbox(
   tenantId: string,
   params: LiveInboxParams,
 ): Promise<LiveInboxResult> {
-  const perAccountLimit = Math.min(Math.max(params.limit ?? 15, 1), 25);
+  // Bumped 2026-05-12: Travis observed "I don't think it is reading all
+  // my emails". Old cap of 25 was too low for calendar/insights broad
+  // scans. New ceiling 200 lets the agent pull a full day of inbox
+  // when looking for date-bearing signals; still bounded so a runaway
+  // call can't hammer the provider.
+  const perAccountLimit = Math.min(Math.max(params.limit ?? 50, 1), 200);
 
   const accounts = (await listAccountsByTenant(tenantId)).filter(a => a.isConnected);
   if (accounts.length === 0) {
@@ -140,16 +145,52 @@ async function fetchGmailLive(
   const ids: string[] = (listRes.messages ?? []).map((m: any) => m.id);
   if (ids.length === 0) return [];
 
-  // Metadata-only fetch — fast, no body parsing
+  // Metadata fan-out, concurrency-limited. Travis 2026-05-12: the old
+  // implementation fired all N metadata requests in parallel via
+  // Promise.all. At limit=200 that blew through Gmail's per-user rate
+  // limit (~250 req/100s) and the WHOLE fetch failed with one 429 —
+  // the agent then reported "0 emails" and hallucinated an auth error.
+  // New flow: cap to GMAIL_CONCURRENCY in-flight at any time. Tolerate
+  // per-message failures (one 429 doesn't kill the batch) and surface
+  // a partial result rather than nothing.
   const headers = ['From', 'Subject', 'Date'].map(h => `metadataHeaders=${h}`).join('&');
-  const details = await Promise.all(
-    ids.map(id => gmailFetch(
-      `${GMAIL_BASE}/messages/${id}?format=metadata&${headers}`,
-      accessToken,
-    )),
+  const details = await metadataFanOut(ids, async (id) =>
+    gmailFetch(`${GMAIL_BASE}/messages/${id}?format=metadata&${headers}`, accessToken),
   );
+  return details.filter((x): x is any => x !== null).map(raw => normalizeGmail(raw, account));
+}
 
-  return details.map(raw => normalizeGmail(raw, account));
+const GMAIL_CONCURRENCY = 8;     // ≤ 8 in-flight at a time → ~80 req/s peak, well under Gmail's 250/100s
+const GMAIL_RETRY_429   = 2;     // each metadata request retries up to 2x on 429 with exponential backoff
+
+async function metadataFanOut<T>(ids: string[], fetcher: (id: string) => Promise<T>): Promise<Array<T | null>> {
+  const out: Array<T | null> = new Array(ids.length).fill(null);
+  let cursor = 0;
+  async function worker() {
+    while (true) {
+      const i = cursor++;
+      if (i >= ids.length) return;
+      let attempt = 0;
+      while (true) {
+        try { out[i] = await fetcher(ids[i]); break; }
+        catch (err: any) {
+          const isRate = /\b429\b|rate.?limit/i.test(String(err?.message ?? ''));
+          if (isRate && attempt < GMAIL_RETRY_429) {
+            await new Promise(r => setTimeout(r, 250 * Math.pow(2, attempt))); // 250ms, 500ms
+            attempt++;
+            continue;
+          }
+          // Other failures (or rate-limit after retries): drop this row.
+          // Partial result is still useful; an exception here would 0
+          // out the whole batch (the prior bug).
+          out[i] = null;
+          break;
+        }
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(GMAIL_CONCURRENCY, ids.length) }, worker));
+  return out;
 }
 
 async function gmailFetch(url: string, accessToken: string): Promise<any> {

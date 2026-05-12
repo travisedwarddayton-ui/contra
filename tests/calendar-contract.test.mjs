@@ -122,6 +122,61 @@ describe('C-AUTH — Missing Google Calendar scope is surfaced as a one-click re
   });
 });
 
+describe('C-LIMITS — Email tools have generous ceilings for broad scans (Travis 2026-05-12: "I don\'t think it is reading all my emails")', () => {
+  it('Gmail metadata fetches are concurrency-limited + retry on 429 (no more "0 emails" from one rate-limit)', async () => {
+    const { readFileSync } = await import('node:fs');
+    const live = readFileSync('/Users/travisdayton/code/contra/src/agents/live-email.ts', 'utf8');
+    const mcp  = readFileSync('/Users/travisdayton/code/contra/src/mcp-servers/gmail/server.ts', 'utf8');
+    // Both call sites must have a bounded-concurrency worker loop AND
+    // retry on 429. The naive unbounded Promise.all was the bug.
+    for (const [name, src] of [['live-email.ts', live], ['gmail mcp server', mcp]]) {
+      assert.match(src, /CONCURRENCY|GMAIL_CONCURRENCY/,
+        `${name}: must define a concurrency cap (≤ 10) for metadata fan-out`);
+      assert.match(src, /\b429\b|rate.?limit/i,
+        `${name}: must detect 429/rate-limit specifically and retry`);
+      assert.match(src, /setTimeout/,
+        `${name}: must back off (setTimeout) between retries`);
+    }
+  });
+
+  it('live_inbox accepts up to 200 messages per call', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync('/Users/travisdayton/code/contra/src/agents/live-email.ts', 'utf8');
+    assert.match(src, /perAccountLimit\s*=\s*Math\.min\(Math\.max\(params\.limit\s*\?\?\s*\d+,\s*1\),\s*(?:1\d{2}|200)\)/,
+      'live_inbox per-account cap must be raised to >= 150 (default 50, max 200) so the calendar agent can scan broadly');
+  });
+
+  it('search_messages MCP tool accepts up to 500 messages per call', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync('/Users/travisdayton/code/contra/src/mcp-servers/gmail/server.ts', 'utf8');
+    assert.match(src, /\.max\(\s*(?:[2-9]\d{2}|500)\s*\)/,
+      'gmail search_messages MCP must allow >= 200 results per call so the agent can fetch a real cross-section in one go');
+  });
+
+  it('search_emails executor cap raised from 10 → 100', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync('/Users/travisdayton/code/contra/src/agents/tools.ts', 'utf8');
+    // The case 'search_emails' block must have Math.min(...?? 25 / ?? 50 ..., 100) — anything ≥ 100.
+    assert.match(src, /case\s+['"]search_emails['"]:\s*\{[\s\S]{0,400}Math\.min\([^)]*,\s*100\)/,
+      'search_emails executor must cap at >= 100 for broad semantic scans');
+  });
+
+  it('Calendar prompt directs broad email sweep, not default-size calls', async () => {
+    const tid = await getTenantId();
+    if (!tid) { console.warn('skip'); return; }
+    await withDb(tenantDbName(tid), async (db) => {
+      const cfg = await db.collection('agent_configs')
+        .findOne({ agentId: 'calendar' }, { projection: { systemPrompt: 1 } });
+      if (!cfg) return;
+      // Prompt must instruct the agent to PASS A LARGE LIMIT explicitly,
+      // not rely on defaults. Otherwise Haiku just calls live_inbox with
+      // no args and gets the default 50.
+      assert.match(cfg.systemPrompt, /limit:\s*1\d{2}|limit:\s*200/,
+        'Calendar prompt must instruct the agent to pass a large limit (>=150) on email sweeps — not rely on defaults');
+    });
+  });
+});
+
 describe('C0 — Agent loop fires calendar-changed SSE event on write', () => {
   // Travis 2026-05-12: "the agent shall update the actual calendar
   // widget! not just respond with dates via chat". The mechanism is an

@@ -479,7 +479,7 @@ These are not equal-weight — most calendar-relevant signals come from email an
 When the user asks "build my calendar", "optimise my week", "fill my schedule", "what should I be doing?", or any general scheduling/optimisation question — **YOU ARE EXPECTED TO WRITE EVENTS, NOT TALK ABOUT WRITING THEM.** The product is a calendar that fills itself. Reply-with-bullets-and-ask-permission is the failure mode.
 
 1. **Pull the current schedule** — list_calendar_events for the window in question.
-2. **Sweep every connected source above** for signals that imply a calendar entry. Hit each source ONCE with a sensible window (typically last 7 days for emails, last 30 days for accounting, all-time for tax deadlines). Don't keep dredging the same source — gather, then reason.
+2. **Sweep every connected source above** for signals that imply a calendar entry. For EMAIL specifically: call live_inbox with limit: 150 AND since_days: 14 to pull a real cross-section, NOT the default 50. Don\'t make 4 small calls — make one big one. Then run targeted searches via gmail__search_messages with limit: 200 for specific date-bearing patterns ("deadline OR due OR invitation OR meeting OR appointment OR webinar newer_than:30d"). For Holded: query_transactions with limit: 200. Gather wide, reason once.
 3. **WRITE every signal you found that has a date.** That includes:
      - Explicit dates+times (calendar invites, webinars, due-by-Friday from Holded) → write at the stated time.
      - Explicit dates only (school notice for May 14, tax deadline) → write as all-day on that date.

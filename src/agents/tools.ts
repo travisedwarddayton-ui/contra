@@ -23,9 +23,9 @@ const EMAIL_TOOLS: Tool[] = [
       type: 'object',
       properties: {
         query:       { type: 'string',  description: 'Optional search string. Gmail search syntax works; Outlook treats it as free-text full-text search.' },
-        limit:       { type: 'number',  description: 'Max messages to return overall (default 15, max 25)' },
+        limit:       { type: 'number',  description: 'Max messages to return overall (default 50, max 200). Bump for broad scans across the inbox.' },
         unread_only: { type: 'boolean', description: 'Only return unread emails' },
-        since_days:  { type: 'number',  description: 'Restrict to the last N days. e.g. 1 for today, 7 for a week.' },
+        since_days:  { type: 'number',  description: 'Restrict to the last N days. e.g. 1 for today, 7 for a week, 30 for a month.' },
       },
       required: [],
     },
@@ -36,7 +36,7 @@ const EMAIL_TOOLS: Tool[] = [
     input_schema: {
       type: 'object',
       properties: {
-        limit: { type: 'number', description: 'Number of emails to return (default 20, max 50)' },
+        limit: { type: 'number', description: 'Number of emails to return (default 50, max 200)' },
         unread_only: { type: 'boolean', description: 'Only return unread emails' },
       },
       required: [],
@@ -44,12 +44,12 @@ const EMAIL_TOOLS: Tool[] = [
   },
   {
     name: 'search_emails',
-    description: 'Semantic search across all emails. Use natural language — finds emails by meaning, not just keywords.',
+    description: 'Semantic search across all indexed emails. Use natural language — finds emails by meaning, not just keywords.',
     input_schema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Natural language search query e.g. "invoices from suppliers", "urgent customer complaints"' },
-        limit: { type: 'number', description: 'Number of results to return (default 10)' },
+        query: { type: 'string', description: 'Natural language search query e.g. "invoices from suppliers", "urgent customer complaints", "events with dates in May"' },
+        limit: { type: 'number', description: 'Number of results to return (default 25, max 100)' },
       },
       required: ['query'],
     },
@@ -381,7 +381,7 @@ export async function executeTool(
 
     case 'get_recent_emails': {
       const col = await emailsCol(tenantId);
-      const limit = Math.min(input.limit ?? 20, 50);
+      const limit = Math.min(input.limit ?? 50, 200);
       const filter: any = {};
       if (input.unread_only) filter.isRead = false;
       const emails = await col
@@ -396,7 +396,7 @@ export async function executeTool(
     }
 
     case 'search_emails': {
-      const limit = input.limit ?? 10;
+      const limit = Math.min(input.limit ?? 25, 100);
       try {
         const queryVec = await generateQueryEmbedding(input.query);
         const results = await graphQuery<any>(

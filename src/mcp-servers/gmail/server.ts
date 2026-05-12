@@ -70,7 +70,7 @@ server.registerTool(
       'Returns metadata (id, threadId, snippet) — use get_message for full body.',
     inputSchema: {
       query: z.string().describe('Gmail query string. Examples: "from:stripe.com", "subject:invoice newer_than:30d", "label:unread".'),
-      limit: z.number().int().min(1).max(50).optional().describe('Max results (default 25, max 50).'),
+      limit: z.number().int().min(1).max(500).optional().describe('Max results (default 50, max 500). Use higher values when scanning broadly for date-bearing signals across the inbox; lower for narrow targeted lookups.'),
     },
   },
   async ({ query, limit }) => {
@@ -78,39 +78,66 @@ server.registerTool(
     const list = await gmail.users.messages.list({
       userId:     'me',
       q:          query,
-      maxResults: limit ?? 25,
+      maxResults: limit ?? 50,
     });
     const ids = (list.data.messages ?? []).map(m => m.id).filter(Boolean) as string[];
 
-    // Fetch metadata for each id (parallel, capped).
-    const detailed = await Promise.all(
-      ids.map(async (id) => {
-        try {
-          const m = await gmail.users.messages.get({
-            userId: 'me',
-            id,
-            format: 'metadata',
-            metadataHeaders: ['From', 'Subject', 'Date'],
-          });
-          const headers = (m.data.payload?.headers ?? []).reduce<Record<string, string>>((acc, h) => {
-            if (h.name && h.value) acc[h.name.toLowerCase()] = h.value;
-            return acc;
-          }, {});
-          return {
-            id,
-            threadId:  m.data.threadId,
-            snippet:   m.data.snippet ?? '',
-            from:      headers['from']    ?? '',
-            subject:   headers['subject'] ?? '',
-            date:      headers['date']    ?? '',
-            labelIds:  m.data.labelIds ?? [],
-          };
-        } catch {
-          return null;
+    // Metadata fan-out, concurrency-limited with retry-on-429.
+    // Travis 2026-05-12: the previous unbounded Promise.all over N IDs
+    // blew through Gmail's per-user rate limit (~250 req/100s) when N
+    // was 100+. Most metadata fetches returned 429, the agent saw a
+    // mostly-null list, and reported "I read 0 emails" with a fake
+    // auth-error suffix. Now: ≤ 8 in-flight at a time + 2 retries with
+    // exponential backoff. Partial failures degrade gracefully instead
+    // of taking the batch to zero.
+    const CONCURRENCY = 8;
+    const MAX_RETRY   = 2;
+    type Row = { id: string; threadId?: string | null; snippet: string; from: string; subject: string; date: string; labelIds: string[] };
+    const detailed: Array<Row | null> = new Array(ids.length).fill(null);
+    let cursor = 0;
+    async function worker() {
+      while (true) {
+        const i = cursor++;
+        if (i >= ids.length) return;
+        let attempt = 0;
+        while (true) {
+          try {
+            const m = await gmail.users.messages.get({
+              userId: 'me',
+              id:      ids[i],
+              format:  'metadata',
+              metadataHeaders: ['From', 'Subject', 'Date'],
+            });
+            const headers = (m.data.payload?.headers ?? []).reduce<Record<string, string>>((acc, h) => {
+              if (h.name && h.value) acc[h.name.toLowerCase()] = h.value;
+              return acc;
+            }, {});
+            detailed[i] = {
+              id:        ids[i],
+              threadId:  m.data.threadId,
+              snippet:   m.data.snippet ?? '',
+              from:      headers['from']    ?? '',
+              subject:   headers['subject'] ?? '',
+              date:      headers['date']    ?? '',
+              labelIds:  m.data.labelIds ?? [],
+            };
+            break;
+          } catch (err: any) {
+            const status = err?.response?.status ?? err?.code;
+            const isRate = status === 429 || /\b429\b|rate.?limit|quota/i.test(String(err?.message ?? ''));
+            if (isRate && attempt < MAX_RETRY) {
+              await new Promise(r => setTimeout(r, 250 * Math.pow(2, attempt)));
+              attempt++;
+              continue;
+            }
+            detailed[i] = null;
+            break;
+          }
         }
-      }),
-    );
-    const results = detailed.filter(Boolean);
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ids.length) }, worker));
+    const results = detailed.filter((x): x is Row => x !== null);
     return { content: [{ type: 'text', text: JSON.stringify(results) }] };
   },
 );
