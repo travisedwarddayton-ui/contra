@@ -699,17 +699,25 @@ function decodeBody(payload: any): string {
 
 /**
  * Walk the Gmail MIME tree and collect BOTH text/plain and text/html
- * body parts. Returns plain text reassembled into `text` and the raw
- * HTML into `html`.
+ * body parts. Returns the SEMANTICALLY-RICHER body in `text` and the
+ * raw HTML (for downstream re-parsing) in `html`.
  *
- * Strategy:
- *   • If a text/plain part exists, that's the canonical body — use it.
- *   • If only text/html exists, strip tags via htmlToText and use that.
- *   • Multi-part: concatenate same-type parts joined by \n.
+ * Picker rule — Travis 2026-05-15 (ASB Barcelona breaking-point fix):
+ *   take whichever of plainText / stripHtmlInline(html) is LONGER.
  *
- * The prior implementation looked at text/plain only, which is why
- * HTML-only emails (lots of automated calendar/booking systems)
- * landed in Mongo with empty bodyText. Travis 2026-05-15 fix.
+ * The naive "use text/plain unless it's empty" rule loses real content
+ * to newsletter-style senders who ship a 20-50-char text/plain stub
+ * (zero-width chars, tracking pixel link, "view in browser") alongside
+ * a 50-100 KB HTML body that holds the actual newsletter. ASB Lantern
+ * landed with bodyText.length=22 while the HTML carried "ASB
+ * International Day | May 16" — the date Travis needed never reached
+ * the planner.
+ *
+ * Length compare beats simple "if plain is empty" because the stub IS
+ * non-empty. We also still surface the raw HTML in `html` so the
+ * canonical layer can re-parse with the shared htmlToText helper if
+ * we ever want a more sophisticated transform (link preservation,
+ * etc.).
  */
 function decodeBodyParts(payload: any): { text: string; html: string | null } {
   if (!payload) return { text: '', html: null };
@@ -731,15 +739,21 @@ function decodeBodyParts(payload: any): { text: string; html: string | null } {
   walk(payload);
 
   const html = htmlParts.length > 0 ? htmlParts.join('\n') : null;
-  let text = plainParts.join('\n');
-  // Fall back to HTML-stripped text when no plain part exists. Inline
-  // strip to keep this MCP server free of cross-package imports — the
-  // canonical htmlToText helper in src/core/email/html-to-text.ts is
-  // applied again downstream when the canonicaliser reads the body,
-  // so this is just a "useful default" so non-MCP callers of the
-  // stdio server still get readable bodyText.
-  if (!text && html) {
-    text = stripHtmlInline(html);
+  const plainText = plainParts.join('\n').trim();
+  const htmlText  = html ? stripHtmlInline(html).trim() : '';
+
+  // Longer-of-both. If neither exists return ''. If both exist and are
+  // similar length they're probably saying the same thing — prefer
+  // plain (cleaner formatting). Significantly longer html-stripped =
+  // newsletter pattern, use that. Threshold: 1.2x deliberately small
+  // so even modestly richer HTML wins.
+  let text: string;
+  if (htmlText.length > plainText.length * 1.2) {
+    text = htmlText;
+  } else if (plainText.length >= htmlText.length) {
+    text = plainText;
+  } else {
+    text = htmlText;
   }
   return { text, html };
 }

@@ -733,15 +733,29 @@ function projectGmailFullMessageToCanonical(
   const dateStr = String(m.date ?? '');
   const receivedAt = dateStr ? new Date(dateStr) : new Date();
 
-  // Body: prefer explicit bodyText from the MCP server (already
-  // decoded from text/plain or HTML-stripped from text/html as a
-  // fallback). If bodyText is empty but bodyHtml is present, run our
-  // shared htmlToText helper here as defence-in-depth (the MCP server
-  // does an inline strip but htmlToText is more thorough).
-  let bodyText = String(m.bodyText ?? '');
-  const bodyHtml = m.bodyHtml ? String(m.bodyHtml) : null;
-  if (!bodyText.trim() && bodyHtml) {
-    bodyText = htmlToText(bodyHtml);
+  // Body picker — defence-in-depth on the MCP server's own picker.
+  //
+  // The MCP server returns `m.bodyText` already chosen as the longer
+  // of (text/plain, stripHtmlInline(html)). We re-apply the same rule
+  // here using the canonical htmlToText helper (more thorough than
+  // the MCP server's inline strip — better block-break handling,
+  // wider entity table). If the canonical strip produces something
+  // longer than what the MCP picked, take that.
+  //
+  // Travis 2026-05-15 — ASB Barcelona stub-and-html senders. A 22-char
+  // text/plain "view in browser" link must NEVER win against a
+  // 100KB HTML newsletter body. Length compare beats "if empty"
+  // because the stub IS non-empty.
+  const mcpBodyText = String(m.bodyText ?? '');
+  const bodyHtml    = m.bodyHtml ? String(m.bodyHtml) : null;
+  const canonicalHtmlText = bodyHtml ? htmlToText(bodyHtml) : '';
+  let bodyText: string;
+  if (canonicalHtmlText.length > mcpBodyText.length * 1.2) {
+    bodyText = canonicalHtmlText;
+  } else if (mcpBodyText.length >= canonicalHtmlText.length) {
+    bodyText = mcpBodyText;
+  } else {
+    bodyText = canonicalHtmlText;
   }
 
   const attachmentsText = composeAttachmentsText(attachments);

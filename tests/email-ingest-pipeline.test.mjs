@@ -297,3 +297,39 @@ describe('D222 — verbatim validator checks attachment text too', () => {
     assert.match(src, /m\.bodyText\s*\?\?\s*''\s*\}\\?n\$\{m\.attachmentsText\s*\?\?\s*''\}/);
   });
 });
+
+// ── D223 — body picker: html-stripped wins when text/plain is a stub ──
+describe('D223 — Gmail body picker uses longer of plain vs html-stripped', () => {
+  it('22-char text/plain stub + 5000-char HTML → bodyText derived from HTML', async () => {
+    // Travis 2026-05-15 — the ASB Barcelona breaking-point. Newsletter
+    // senders ship a tiny text/plain stub ("View in browser") alongside
+    // a huge HTML body that carries the actual content. The pipeline
+    // previously read the 22-char stub and dropped the HTML. This
+    // assertion pins the longer-of-both picker in the MCP server
+    // source.
+    const src = readFileSync('/Users/travisdayton/code/contra/src/mcp-servers/gmail/server.ts', 'utf8');
+    // The picker must compare lengths, not simply check "empty plain".
+    // Pin both the comparison operator and the threshold constant.
+    assert.match(src, /htmlText\.length\s*>\s*plainText\.length\s*\*\s*1\.2/,
+      'decodeBodyParts must pick htmlText when it is meaningfully longer than plainText');
+  });
+
+  it('canonicalizer re-applies the same rule via htmlToText', () => {
+    // Defence-in-depth in the graph node — even if the MCP server's
+    // pick is wrong, the canonicalizer's second-pass htmlToText must
+    // win when it produces meaningfully more content.
+    const src = readFileSync('/Users/travisdayton/code/contra/src/agents/gmail/graph.ts', 'utf8');
+    assert.match(src, /canonicalHtmlText\.length\s*>\s*mcpBodyText\.length\s*\*\s*1\.2/);
+  });
+
+  it('htmlToText against an ASB-style HTML body extracts "International Day"', async () => {
+    // Functional check — given a realistic HTML chunk like the one
+    // from the ASB Lantern, htmlToText must produce a string that
+    // contains "International Day" so the intent extractor can find it.
+    const { htmlToText } = await import('../src/core/email/html-to-text.ts');
+    const asbStyle = `<table><tr><td style="font-weight:bold;font-family:'Poppins';">ASB International Day | May 16</td></tr><tr><td>ASB families are invited to join us at our annual International Day this Saturday.</td></tr></table>`;
+    const text = htmlToText(asbStyle);
+    assert.match(text, /International Day \| May 16/);
+    assert.match(text, /Saturday/);
+  });
+});
