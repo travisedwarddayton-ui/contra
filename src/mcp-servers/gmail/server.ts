@@ -148,7 +148,10 @@ server.registerTool(
   'get_message',
   {
     title: 'Get a single Gmail message',
-    description: 'Fetch full body + headers for a specific message id.',
+    description: 'Fetch full body + headers + attachment metadata for a specific message id. ' +
+      'Returns plain-text body (decoded from text/plain or HTML-stripped from text/html, whichever exists), ' +
+      'recipient lists (to/cc/bcc), and attachments[]={ attachmentId, filename, mimeType, sizeBytes }. ' +
+      'Use get_attachment(messageId, attachmentId) to fetch raw attachment bytes.',
     inputSchema: {
       messageId: z.string().describe('Gmail message id (e.g. "18b1d4..." — same shape as search_messages.id).'),
     },
@@ -160,19 +163,65 @@ server.registerTool(
       if (h.name && h.value) acc[h.name.toLowerCase()] = h.value;
       return acc;
     }, {});
-    const body = decodeBody(m.data.payload);
+    const { text, html } = decodeBodyParts(m.data.payload);
+    const attachments = collectAttachments(m.data.payload);
     const out = {
-      id:         m.data.id,
-      threadId:   m.data.threadId,
-      snippet:    m.data.snippet ?? '',
-      from:       headers['from']    ?? '',
-      to:         headers['to']      ?? '',
-      subject:    headers['subject'] ?? '',
-      date:       headers['date']    ?? '',
-      labelIds:   m.data.labelIds ?? [],
-      bodyText:   body,
+      id:           m.data.id,
+      threadId:     m.data.threadId,
+      snippet:      m.data.snippet ?? '',
+      from:         headers['from']    ?? '',
+      to:           headers['to']      ?? '',
+      cc:           headers['cc']      ?? '',
+      bcc:          headers['bcc']     ?? '',
+      replyTo:      headers['reply-to'] ?? '',
+      subject:      headers['subject'] ?? '',
+      date:         headers['date']    ?? '',
+      labelIds:     m.data.labelIds ?? [],
+      sizeEstimate: m.data.sizeEstimate ?? 0,
+      bodyText:     text,
+      bodyHtml:     html,
+      attachments,  // [{ attachmentId, filename, mimeType, sizeBytes }]
     };
     return { content: [{ type: 'text', text: JSON.stringify(out) }] };
+  },
+);
+
+// ---- get_attachment -------------------------------------------------------
+
+server.registerTool(
+  'get_attachment',
+  {
+    title: 'Fetch a Gmail attachment by id',
+    description: 'Fetch the raw bytes of a specific attachment. Returns base64-encoded data. ' +
+      'Use this after get_message has surfaced the attachment metadata. Bytes are decoded from ' +
+      'base64url (Gmail\'s wire format) into standard base64 so downstream consumers can call ' +
+      'Buffer.from(b64, "base64") directly.',
+    inputSchema: {
+      messageId:    z.string().describe('Gmail message id that owns the attachment.'),
+      attachmentId: z.string().describe('Attachment id from get_message.attachments[].attachmentId.'),
+    },
+  },
+  async ({ messageId, attachmentId }) => {
+    const gmail = gmailClient();
+    const r = await gmail.users.messages.attachments.get({
+      userId:       'me',
+      messageId,
+      id:           attachmentId,
+    });
+    // Gmail returns base64url; re-encode to standard base64 for caller
+    // convenience (Buffer.from(b64, 'base64') is the universal idiom).
+    const dataB64url = String(r.data.data ?? '');
+    const bytes = Buffer.from(dataB64url, 'base64url');
+    return {
+      content: [{
+        type: 'text',
+        text: JSON.stringify({
+          attachmentId,
+          sizeBytes:  bytes.length,
+          base64:     bytes.toString('base64'),
+        }),
+      }],
+    };
   },
 );
 
@@ -645,18 +694,109 @@ server.registerTool(
  * snippet if no plain part exists. Strips base64url decoding.
  */
 function decodeBody(payload: any): string {
-  if (!payload) return '';
-  const collect = (part: any): string => {
-    if (!part) return '';
-    if (part.mimeType === 'text/plain' && part.body?.data) {
-      return Buffer.from(part.body.data, 'base64url').toString('utf-8');
+  return decodeBodyParts(payload).text;
+}
+
+/**
+ * Walk the Gmail MIME tree and collect BOTH text/plain and text/html
+ * body parts. Returns plain text reassembled into `text` and the raw
+ * HTML into `html`.
+ *
+ * Strategy:
+ *   • If a text/plain part exists, that's the canonical body — use it.
+ *   • If only text/html exists, strip tags via htmlToText and use that.
+ *   • Multi-part: concatenate same-type parts joined by \n.
+ *
+ * The prior implementation looked at text/plain only, which is why
+ * HTML-only emails (lots of automated calendar/booking systems)
+ * landed in Mongo with empty bodyText. Travis 2026-05-15 fix.
+ */
+function decodeBodyParts(payload: any): { text: string; html: string | null } {
+  if (!payload) return { text: '', html: null };
+  const plainParts: string[] = [];
+  const htmlParts:  string[] = [];
+
+  const walk = (part: any): void => {
+    if (!part) return;
+    const mt = String(part.mimeType ?? '').toLowerCase();
+    if (mt === 'text/plain' && part.body?.data) {
+      plainParts.push(Buffer.from(part.body.data, 'base64url').toString('utf-8'));
+    } else if (mt === 'text/html' && part.body?.data) {
+      htmlParts.push(Buffer.from(part.body.data, 'base64url').toString('utf-8'));
     }
     if (Array.isArray(part.parts)) {
-      return part.parts.map(collect).filter(Boolean).join('\n');
+      for (const sub of part.parts) walk(sub);
     }
-    return '';
   };
-  return collect(payload);
+  walk(payload);
+
+  const html = htmlParts.length > 0 ? htmlParts.join('\n') : null;
+  let text = plainParts.join('\n');
+  // Fall back to HTML-stripped text when no plain part exists. Inline
+  // strip to keep this MCP server free of cross-package imports — the
+  // canonical htmlToText helper in src/core/email/html-to-text.ts is
+  // applied again downstream when the canonicaliser reads the body,
+  // so this is just a "useful default" so non-MCP callers of the
+  // stdio server still get readable bodyText.
+  if (!text && html) {
+    text = stripHtmlInline(html);
+  }
+  return { text, html };
+}
+
+function stripHtmlInline(html: string): string {
+  return html
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|tr|li|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"').replace(/&#39;/gi, "'").replace(/&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_m, n) => {
+      const code = parseInt(n, 10);
+      return Number.isFinite(code) && code > 0 && code < 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Walk the Gmail MIME tree and surface attachment metadata. Anything
+ * with a `filename` and an `attachmentId` in body is an attachment.
+ *
+ * Notably, Gmail's MIME tree can have body parts that are attachments
+ * (filename + attachmentId) AND parts that are inline content (no
+ * filename, body.data inline). We surface only the former.
+ */
+function collectAttachments(payload: any): Array<{
+  attachmentId: string;
+  filename:     string;
+  mimeType:     string;
+  sizeBytes:    number;
+}> {
+  if (!payload) return [];
+  const out: Array<{ attachmentId: string; filename: string; mimeType: string; sizeBytes: number }> = [];
+  const walk = (part: any): void => {
+    if (!part) return;
+    const filename = String(part.filename ?? '').trim();
+    const attId    = String(part.body?.attachmentId ?? '').trim();
+    if (filename && attId) {
+      out.push({
+        attachmentId: attId,
+        filename,
+        mimeType:     String(part.mimeType ?? 'application/octet-stream'),
+        sizeBytes:    Number(part.body?.size ?? 0),
+      });
+    }
+    if (Array.isArray(part.parts)) {
+      for (const sub of part.parts) walk(sub);
+    }
+  };
+  walk(payload);
+  return out;
 }
 
 // ---------------------------------------------------------------------------

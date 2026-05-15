@@ -408,6 +408,13 @@ function projectOutlookMessageToCanonical(m: any, accountId: string): CanonicalE
     bodyText:        String(m.bodyPreview ?? ''),
     bodyHtml:        null,
     snippet:         String(m.bodyPreview ?? ''),
+    // Outlook ingest hasn't been upgraded to the engineered pipeline
+    // yet (2026-05-15) — keep these as defaults so the shape stays
+    // CanonicalEmail-compatible. When Outlook gets the same treatment,
+    // populate from Graph API attachments + full body.
+    attachments:     [],
+    attachmentsText: '',
+    embedding:       null,
     receivedAt,
     sentAt:          null,
     isRead:          Boolean(m.isRead),

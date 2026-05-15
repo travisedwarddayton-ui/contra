@@ -82,27 +82,46 @@ export async function persistCanonicalEmails(opts: {
   }
 
   // ── 3. FalkorDB: MERGE :Email + :Party nodes ──────────────────────────
+  //
+  // The :Email node now carries the voyage-3-lite embedding (when the
+  // refresh's embed node managed to generate one) plus hasAttachments /
+  // attachmentCount so callers can filter for "emails with an ICS
+  // invite" without round-tripping through Mongo.
+  //
+  // Travis 2026-05-15 — wires the embedding onto the graph node so
+  // future graph-level RAG queries (vector index on :Email.embedding)
+  // can return real hits instead of the schema's previous null.
   await graphWrite(
     tenantId,
     `UNWIND $emails AS e
      MERGE (msg:Email { messageId: e.messageId })
-     SET msg.accountId   = e.accountId,
-         msg.threadId    = e.threadId,
-         msg.receivedAt  = e.receivedAt,
-         msg.fromAddress = e.fromAddress,
-         msg.subject     = e.subject,
-         msg.isRead      = e.isRead,
-         msg.source      = e.source`,
+     SET msg.accountId       = e.accountId,
+         msg.threadId        = e.threadId,
+         msg.receivedAt      = e.receivedAt,
+         msg.fromAddress     = e.fromAddress,
+         msg.subject         = e.subject,
+         msg.isRead          = e.isRead,
+         msg.source          = e.source,
+         msg.hasAttachments  = e.hasAttachments,
+         msg.attachmentCount = e.attachmentCount,
+         msg.embedding       = e.embedding`,
     {
       emails: emails.map(e => ({
-        messageId:   e.messageId,
-        accountId:   e.accountId,
-        threadId:    e.threadId,
-        receivedAt:  e.receivedAt.toISOString(),
-        fromAddress: e.fromAddress,
-        subject:     e.subject,
-        isRead:      e.isRead,
-        source:      e.source,
+        messageId:       e.messageId,
+        accountId:       e.accountId,
+        threadId:        e.threadId,
+        receivedAt:      e.receivedAt.toISOString(),
+        fromAddress:     e.fromAddress,
+        subject:         e.subject,
+        isRead:          e.isRead,
+        source:          e.source,
+        hasAttachments:  Boolean(e.hasAttachments),
+        attachmentCount: Number(e.attachmentCount ?? 0),
+        // Persist embedding only when present. FalkorDB accepts a
+        // numeric array as a node property — when we omit/null it,
+        // the property is not set (no overwrite of an older successful
+        // embedding from a re-fetched message).
+        embedding:       e.embedding ?? null,
       })),
     },
   );

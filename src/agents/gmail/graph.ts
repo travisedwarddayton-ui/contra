@@ -51,8 +51,46 @@ import { persistCanonicalEmails } from '../../core/canonical/persist-emails.js';
 import { runEmailDAGForThread } from '../email/dag-graph.js';
 import { runEmailClusterRefresh } from '../email/cluster-graph.js';
 import { runEmailCrossLinkRefresh } from '../email/crosslink-graph.js';
-import type { CanonicalEmail } from '../../core/canonical/email.js';
+import type { CanonicalEmail, CanonicalAttachment } from '../../core/canonical/email.js';
+import { parseAttachment, composeAttachmentsText } from '../../core/email/attachment-parsers/dispatch.js';
+import { htmlToText } from '../../core/email/html-to-text.js';
+import { embedEmailsBatch } from '../../core/email/embed-email.js';
 export type { CanonicalEmail } from '../../core/canonical/email.js';
+
+/** Concurrency cap for fan-out Gmail API calls. Stays well inside the
+ *  per-user 250-req-per-100s budget. The MCP server's own metadata
+ *  loop uses the same cap; we re-use the number for body + attachment
+ *  fetches so the overall refresh tick stays predictable. */
+const GMAIL_FETCH_CONCURRENCY = 8;
+
+/**
+ * Generic concurrency-capped map. Used for fan-out fetches in
+ * fetch_bodies and fetch_attachments. Same shape as the worker pool in
+ * the MCP server's search_messages — but kept local to the refresh
+ * graph because the failure handling differs (we want partial-success
+ * to fall through rather than retry indefinitely).
+ */
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, idx: number) => Promise<R>,
+): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let cursor = 0;
+  async function run() {
+    while (true) {
+      const i = cursor++;
+      if (i >= items.length) return;
+      try { out[i] = await worker(items[i], i); }
+      catch (err: any) {
+        // Surface the error as the result; caller decides what to do.
+        out[i] = err as any;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, run));
+  return out;
+}
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -268,7 +306,16 @@ const RefreshState = Annotation.Root({
   tenantId:    Annotation<TenantId>,
   windowDays:  Annotation<number>({ default: () => 1, reducer: (_, v) => v }),
   accountId:   Annotation<string>({ default: () => '', reducer: (_, v) => v }),
-  rawMessages: Annotation<any[]>({ default: () => [], reducer: (_, v) => v }),
+  // search → metadata for each new message (id, threadId, snippet, etc.)
+  searchHits:  Annotation<any[]>({ default: () => [], reducer: (_, v) => v }),
+  // fetch_bodies → full message payloads from get_message. Each is
+  // { id, threadId, from, to, cc, bcc, subject, date, snippet,
+  //   labelIds, bodyText, bodyHtml, attachments[] }.
+  fullMessages: Annotation<any[]>({ default: () => [], reducer: (_, v) => v }),
+  // fetch_and_parse_attachments → per-messageId list of CanonicalAttachment
+  attachmentsByMessage: Annotation<Record<string, CanonicalAttachment[]>>({
+    default: () => ({}), reducer: (_, v) => v,
+  }),
   canonical:   Annotation<CanonicalEmail[]>({ default: () => [], reducer: (_, v) => v }),
   needsReauth: Annotation<boolean>({ default: () => false, reducer: (_, v) => v }),
 });
@@ -279,6 +326,9 @@ const refreshGraphBuilder = new StateGraph(RefreshState)
     if (!r.ok) return { needsReauth: true };
     return { accountId: r.accountId };
   })
+  // search → metadata-only id discovery. Cheap; the heavy lifting is
+  // in fetch_bodies. We still use search_messages because it's
+  // concurrency-capped + retry-aware for the metadata leg.
   .addNode('search', async (state) => {
     if (state.needsReauth) return {};
     try {
@@ -288,18 +338,137 @@ const refreshGraphBuilder = new StateGraph(RefreshState)
         'search_messages',
         { query: `newer_than:${state.windowDays}d`, limit: 50 },
       );
-      return { rawMessages: extractJsonFromMcpResult(r) };
+      return { searchHits: extractJsonFromMcpResult(r) };
     } catch (err: any) {
       const msg = String(err?.message ?? err);
       if (/401|unauthor/i.test(msg)) return { needsReauth: true };
       throw err;
     }
   })
+  // fetch_bodies → call get_message for each id in parallel. This is
+  // the structural fix to the 2026-05-15 "agent reading 200-char
+  // snippets" bug. We now pull the full payload (text/plain +
+  // text/html + attachment metadata) for every message.
+  .addNode('fetch_bodies', async (state) => {
+    if (state.needsReauth || state.searchHits.length === 0) return {};
+    const ids = state.searchHits
+      .map((h: any) => String(h?.id ?? ''))
+      .filter(Boolean);
+    if (ids.length === 0) return {};
+    const results = await mapWithConcurrency(ids, GMAIL_FETCH_CONCURRENCY, async (id) => {
+      try {
+        const r = await callToolForTenant(
+          state.tenantId,
+          GMAIL_MCP_SERVER_NAME,
+          'get_message',
+          { messageId: id },
+        );
+        const parsed = extractFirstJsonObjectFromMcpResult(r);
+        return parsed;
+      } catch (err: any) {
+        console.warn(`[gmail-agent] get_message failed for id=${id}: ${err?.message ?? err}`);
+        return null;
+      }
+    });
+    const fullMessages = results.filter((m: any) => m && typeof m === 'object' && m.id);
+    console.log(`[gmail-agent] fetched full bodies: ${fullMessages.length}/${ids.length}`);
+    return { fullMessages };
+  })
+  // fetch_and_parse_attachments → for each attachment in each
+  // message, fetch the bytes via get_attachment and route through
+  // the parser dispatcher (PDF / ICS / text). The result is an
+  // array of CanonicalAttachment keyed by messageId; canonicalize
+  // pulls them in.
+  .addNode('fetch_and_parse_attachments', async (state) => {
+    if (state.fullMessages.length === 0) return {};
+    type AttRef = { messageId: string; attachmentId: string; filename: string; mimeType: string; sizeBytes: number };
+    const queue: AttRef[] = [];
+    for (const m of state.fullMessages) {
+      const atts = Array.isArray(m?.attachments) ? m.attachments : [];
+      for (const a of atts) {
+        if (!a?.attachmentId || !a?.filename) continue;
+        queue.push({
+          messageId:    String(m.id),
+          attachmentId: String(a.attachmentId),
+          filename:     String(a.filename),
+          mimeType:     String(a.mimeType ?? 'application/octet-stream'),
+          sizeBytes:    Number(a.sizeBytes ?? 0),
+        });
+      }
+    }
+    if (queue.length === 0) return { attachmentsByMessage: {} };
+
+    const parsed = await mapWithConcurrency(queue, GMAIL_FETCH_CONCURRENCY, async (ref) => {
+      try {
+        const r = await callToolForTenant(
+          state.tenantId,
+          GMAIL_MCP_SERVER_NAME,
+          'get_attachment',
+          { messageId: ref.messageId, attachmentId: ref.attachmentId },
+        );
+        const payload = extractFirstJsonObjectFromMcpResult(r);
+        const b64 = String(payload?.base64 ?? '');
+        const bytes = b64 ? Buffer.from(b64, 'base64') : Buffer.alloc(0);
+        const att = await parseAttachment({
+          attachmentId: ref.attachmentId,
+          filename:     ref.filename,
+          mimeType:     ref.mimeType,
+          bytes,
+        });
+        return { messageId: ref.messageId, att };
+      } catch (err: any) {
+        console.warn(`[gmail-agent] attachment fetch failed (msg=${ref.messageId}, att=${ref.attachmentId}): ${err?.message ?? err}`);
+        return {
+          messageId: ref.messageId,
+          att: {
+            attachmentId: ref.attachmentId,
+            filename:     ref.filename,
+            mimeType:     ref.mimeType,
+            sizeBytes:    ref.sizeBytes,
+            extractedText: '',
+            parseStatus:   'parse_error' as const,
+            parseError:    String(err?.message ?? err).slice(0, 500),
+          },
+        };
+      }
+    });
+
+    const byMessage: Record<string, CanonicalAttachment[]> = {};
+    let totalExtracted = 0;
+    for (const r of parsed) {
+      if (!r || !(r as any).messageId) continue;
+      const { messageId, att } = r as { messageId: string; att: CanonicalAttachment };
+      const arr = byMessage[messageId] ?? [];
+      arr.push(att);
+      byMessage[messageId] = arr;
+      if (att.parseStatus === 'extracted') totalExtracted += 1;
+    }
+    console.log(`[gmail-agent] parsed attachments: ${totalExtracted}/${queue.length} extracted`);
+    return { attachmentsByMessage: byMessage };
+  })
+  // canonicalize → build CanonicalEmail per message using full body
+  // + parsed attachments. No more snippet-as-body. The shape now
+  // matches what the intent extractor / embedder / cross-link γ
+  // expect to see.
   .addNode('canonicalize', async (state) => {
-    const canonical = state.rawMessages
-      .map((m) => projectGmailMessageToCanonical(m, state.accountId))
+    const canonical = state.fullMessages
+      .map((m) => {
+        const messageId = String(m?.id ?? '');
+        const atts = state.attachmentsByMessage[messageId] ?? [];
+        return projectGmailFullMessageToCanonical(m, state.accountId, atts);
+      })
       .filter((e): e is CanonicalEmail => e !== null);
     return { canonical };
+  })
+  // embed → batch voyage-3-lite call. Embeddings land on each
+  // CanonicalEmail and get persisted to the :Email FalkorDB node.
+  .addNode('embed', async (state) => {
+    if (state.canonical.length === 0) return {};
+    const vectors = await embedEmailsBatch(state.canonical);
+    const withEmbeddings = state.canonical.map((e, i) => ({ ...e, embedding: vectors[i] ?? null }));
+    const ok = vectors.filter(v => v !== null).length;
+    console.log(`[gmail-agent] embedded: ${ok}/${state.canonical.length} emails`);
+    return { canonical: withEmbeddings };
   })
   .addNode('persist', async (state) => {
     if (state.canonical.length === 0) return {};
@@ -385,8 +554,11 @@ const refreshGraphBuilder = new StateGraph(RefreshState)
   })
   .addEdge(START, 'refresh-token')
   .addConditionalEdges('refresh-token', (s) => (s.needsReauth ? END : 'search'))
-  .addConditionalEdges('search', (s) => (s.needsReauth ? END : 'canonicalize'))
-  .addEdge('canonicalize', 'persist')
+  .addConditionalEdges('search', (s) => (s.needsReauth ? END : 'fetch_bodies'))
+  .addEdge('fetch_bodies', 'fetch_and_parse_attachments')
+  .addEdge('fetch_and_parse_attachments', 'canonicalize')
+  .addEdge('canonicalize', 'embed')
+  .addEdge('embed', 'persist')
   .addEdge('persist', 'extract_intent')
   .addEdge('extract_intent', 'cluster_refresh')
   .addEdge('cluster_refresh', 'cross_link')
@@ -498,15 +670,18 @@ function parseFromHeader(from: string): { name: string; address: string } {
   return { name: '', address: from.trim().toLowerCase() };
 }
 
+/**
+ * Legacy canonicalizer — accepts the metadata-only shape from
+ * search_messages. Kept for callers that still want fast metadata
+ * projection (e.g. credential-discovery searches). The refresh path
+ * now uses projectGmailFullMessageToCanonical instead.
+ */
 function projectGmailMessageToCanonical(m: any, accountId: string): CanonicalEmail | null {
   if (!m || typeof m !== 'object' || typeof m.id !== 'string') return null;
   const { name, address } = parseFromHeader(String(m.from ?? ''));
   const labelIds: string[] = Array.isArray(m.labelIds) ? m.labelIds.map(String) : [];
   const dateStr = String(m.date ?? '');
   const receivedAt = dateStr ? new Date(dateStr) : new Date();
-  // Project to the rich CanonicalEmail shape (core/canonical/email.ts).
-  // Fields not available from search-metadata stay empty/false rather than
-  // null, to match the existing schema's defaults.
   return {
     messageId:       `gmail:${m.id}`,
     accountId,
@@ -515,22 +690,101 @@ function projectGmailMessageToCanonical(m: any, accountId: string): CanonicalEma
     subject:         String(m.subject ?? ''),
     fromAddress:     address,
     fromName:        name || null,
-    toAddresses:     [],   // metadata-only fetch; to/cc/bcc need format=full
+    toAddresses:     [],
     ccAddresses:     [],
     bccAddresses:    [],
     replyToAddress:  null,
     bodyText:        String(m.snippet ?? ''),
     bodyHtml:        null,
     snippet:         String(m.snippet ?? ''),
+    attachments:     [],
+    attachmentsText: '',
+    embedding:       null,
     receivedAt,
     sentAt:          null,
     isRead:          !labelIds.includes('UNREAD'),
     isStarred:       labelIds.includes('STARRED'),
     isDraft:         labelIds.includes('DRAFT'),
-    hasAttachments:  false,    // determined from full payload; not in metadata
+    hasAttachments:  false,
     attachmentCount: 0,
     labels:          labelIds,
     importance:      labelIds.includes('IMPORTANT') ? 'high' : 'normal',
     sizeBytes:       null,
   };
+}
+
+/**
+ * Refresh-path canonicalizer — accepts the FULL payload from
+ * get_message (bodyText + bodyHtml + recipient lists + attachment
+ * metadata) and the parsed attachment array. Produces a complete
+ * CanonicalEmail.
+ *
+ * Travis 2026-05-15 — replaces the snippet-as-bodyText behaviour that
+ * left ~95% of email content invisible to the intent extractor.
+ */
+function projectGmailFullMessageToCanonical(
+  m: any,
+  accountId: string,
+  attachments: CanonicalAttachment[],
+): CanonicalEmail | null {
+  if (!m || typeof m !== 'object' || typeof m.id !== 'string') return null;
+  const { name, address } = parseFromHeader(String(m.from ?? ''));
+  const labelIds: string[] = Array.isArray(m.labelIds) ? m.labelIds.map(String) : [];
+  const dateStr = String(m.date ?? '');
+  const receivedAt = dateStr ? new Date(dateStr) : new Date();
+
+  // Body: prefer explicit bodyText from the MCP server (already
+  // decoded from text/plain or HTML-stripped from text/html as a
+  // fallback). If bodyText is empty but bodyHtml is present, run our
+  // shared htmlToText helper here as defence-in-depth (the MCP server
+  // does an inline strip but htmlToText is more thorough).
+  let bodyText = String(m.bodyText ?? '');
+  const bodyHtml = m.bodyHtml ? String(m.bodyHtml) : null;
+  if (!bodyText.trim() && bodyHtml) {
+    bodyText = htmlToText(bodyHtml);
+  }
+
+  const attachmentsText = composeAttachmentsText(attachments);
+
+  return {
+    messageId:       `gmail:${m.id}`,
+    accountId,
+    threadId:        typeof m.threadId === 'string' ? `gmail:${m.threadId}` : null,
+    source:          'gmail',
+    subject:         String(m.subject ?? ''),
+    fromAddress:     address,
+    fromName:        name || null,
+    toAddresses:     parseAddressList(String(m.to ?? '')),
+    ccAddresses:     parseAddressList(String(m.cc ?? '')),
+    bccAddresses:    parseAddressList(String(m.bcc ?? '')),
+    replyToAddress:  parseAddressList(String(m.replyTo ?? ''))[0] ?? null,
+    bodyText,
+    bodyHtml,
+    snippet:         String(m.snippet ?? ''),
+    attachments,
+    attachmentsText,
+    embedding:       null,  // set by the embed node
+    receivedAt,
+    sentAt:          null,
+    isRead:          !labelIds.includes('UNREAD'),
+    isStarred:       labelIds.includes('STARRED'),
+    isDraft:         labelIds.includes('DRAFT'),
+    hasAttachments:  attachments.length > 0,
+    attachmentCount: attachments.length,
+    labels:          labelIds,
+    importance:      labelIds.includes('IMPORTANT') ? 'high' : 'normal',
+    sizeBytes:       Number(m.sizeEstimate ?? 0) || null,
+  };
+}
+
+/** Parse a comma-separated "Name <addr>, addr2" header into addresses only. */
+function parseAddressList(raw: string): string[] {
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map(s => {
+      const m = s.match(/<([^>]+)>/);
+      return (m ? m[1] : s).trim().toLowerCase();
+    })
+    .filter(s => s.includes('@'));
 }

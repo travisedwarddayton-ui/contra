@@ -31,6 +31,17 @@ import type { CanonicalEmail } from '../../core/canonical/email.js';
 import type { ThreadIntentExtraction } from '../../core/canonical/email-intent.js';
 
 const EXTRACT_MODEL = 'claude-haiku-4-5';
+
+/** Per-message body cap fed to the LLM. Raised from 4000 to 16000 on
+ *  2026-05-15 once the ingest pipeline started populating full bodies.
+ *  Haiku handles 200k tokens of input total — 16000 chars * ~20
+ *  messages * char-per-token ≈ well under the budget. */
+export const MAX_INPUT_BODY_CHARS = 16000;
+
+/** Per-message attachments-text cap. Holds ICS event blocks (small),
+ *  PDF excerpts, and other extracted attachment payloads. Separate cap
+ *  so a single huge PDF can't crowd out the body. */
+export const MAX_INPUT_ATTACHMENTS_CHARS = 16000;
 // Haiku is the right call here — extraction is a structured-output
 // task with a tool-use schema constraining the output. The model
 // doesn't need to reason creatively; it needs to pattern-match
@@ -104,27 +115,42 @@ export async function extractThreadIntent(opts: {
   const client = new Anthropic({ apiKey });
 
   // Compose the thread as one user message — the extractor needs to
-  // see the whole conversation to apply closure logic. Bodies are
-  // truncated at 4000 chars per message to keep input bounded; the
-  // important signal is in the first paragraph + closing of each
-  // message, which is always within that window.
+  // see the whole conversation to apply closure logic.
+  //
+  // Travis 2026-05-15 — the prior 4000-char cap was a holdover from
+  // when emails came through with empty bodyText (the snippet-as-body
+  // bug). Now that the ingest pipeline pulls full bodies + attachment
+  // text, raise the per-message cap to 16000 chars and ALSO include
+  // the attachmentsText so ICS invite dates and PDF deadlines reach
+  // the model. Haiku's 200k context budget makes this trivially safe
+  // even on long threads.
+  //
+  // Bodies and attachment text together are capped at MAX_INPUT_CHARS
+  // per message so a single 50k-char PDF can't push later messages
+  // out of context.
   const userText = [
     `My addresses (outbound = anything I sent): ${myAddresses.join(', ')}`,
     '',
     'Thread (oldest first):',
     '',
     ...thread.map((m, i) => {
-      const body = (m.bodyText ?? '').slice(0, 4000);
+      const bodyRaw = (m.bodyText ?? '').slice(0, MAX_INPUT_BODY_CHARS);
+      const attRaw  = (m.attachmentsText ?? '').slice(0, MAX_INPUT_ATTACHMENTS_CHARS);
       const dir = myAddresses.includes(m.fromAddress.toLowerCase()) ? '[OUTBOUND]' : '[INBOUND]';
-      return [
+      const sections = [
         `--- Message ${i + 1} (messageId=${m.messageId}, threadId=${m.threadId ?? 'none'}) ---`,
         `${dir} From: ${m.fromName ?? m.fromAddress} <${m.fromAddress}>`,
         `Date: ${m.receivedAt.toISOString()}`,
         `To: ${m.toAddresses.join(', ')}`,
         `Subject: ${m.subject}`,
         '',
-        body,
-      ].join('\n');
+        bodyRaw,
+      ];
+      if (attRaw.trim()) {
+        sections.push('');
+        sections.push(attRaw);
+      }
+      return sections.join('\n');
     }),
   ].join('\n');
 
@@ -208,17 +234,23 @@ export async function extractThreadIntent(opts: {
   const raw = toolBlock.input as ToolInput;
 
   // Verbatim-quote validation. Drop any commitment / question whose
-  // quoted sentence doesn't appear in the source message body. This
-  // is the line between "world-class" and "yet another LLM that makes
-  // stuff up".
-  const bodyByMessageId = new Map(thread.map(m => [m.messageId, m.bodyText ?? '']));
+  // quoted sentence doesn't appear in the source message body or its
+  // attachment text. This is the line between "world-class" and "yet
+  // another LLM that makes stuff up".
+  //
+  // Travis 2026-05-15 — the corpus now includes attachmentsText
+  // (ICS event SUMMARY/DESCRIPTION, PDF text). A commitment quoted
+  // from an ICS DESCRIPTION must still validate.
+  const corpusByMessageId = new Map(
+    thread.map(m => [m.messageId, `${m.bodyText ?? ''}\n${m.attachmentsText ?? ''}`]),
+  );
   const validQuote = (messageId: string, quote: string): boolean => {
-    const body = bodyByMessageId.get(messageId);
-    if (!body) return false;
+    const corpus = corpusByMessageId.get(messageId);
+    if (!corpus) return false;
     // Tolerant compare — collapse whitespace runs to a single space
     // both sides so a model that normalises newlines isn't rejected.
     const norm = (s: string) => s.replace(/\s+/g, ' ').trim();
-    return norm(body).includes(norm(quote));
+    return norm(corpus).includes(norm(quote));
   };
 
   const commitments = raw.commitments
