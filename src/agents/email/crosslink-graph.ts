@@ -73,7 +73,10 @@ interface EmailRecord {
 
 interface EventRecord {
   eventId:     string;
-  summary:     string;
+  // CanonicalCalendarEvent calls it `title` (NOT Google's `summary`).
+  // Reading the wrong field returns undefined and crashes downstream
+  // at .slice / .toLowerCase. Stay aligned with canonical/calendar.ts.
+  title:       string;
   description: string | null;
   location:    string | null;
   startsAt:    Date;
@@ -151,7 +154,7 @@ async function linkInvitesNode(s: S): Promise<Partial<S>> {
   const hi = new Date(Math.max(...invites.map(i => i.receivedAt.getTime())) + EVENT_INVITE_WINDOW_DAYS * 86400_000);
   const events = await db.collection('calendar_events').find(
     { startsAt: { $gte: lo, $lte: hi } },
-    { projection: { _id: 0, eventId: 1, summary: 1, description: 1, location: 1, startsAt: 1 } },
+    { projection: { _id: 0, eventId: 1, title: 1, description: 1, location: 1, startsAt: 1 } },
   ).toArray() as unknown as EventRecord[];
 
   const links: CanonicalEmailEventLink[] = [];
@@ -163,7 +166,8 @@ async function linkInvitesNode(s: S): Promise<Partial<S>> {
     for (const ev of events) {
       const start = ev.startsAt instanceof Date ? ev.startsAt : new Date(ev.startsAt as unknown as string);
       if (start < windowLo || start > windowHi) continue;
-      if (!subjectMatchesEvent(targetName, ev.summary)) continue;
+      const evTitle = ev.title ?? '';
+      if (!subjectMatchesEvent(targetName, evTitle)) continue;
       links.push({
         messageId:      e.messageId,
         sourceThreadId: e.threadId,
@@ -171,7 +175,7 @@ async function linkInvitesNode(s: S): Promise<Partial<S>> {
         targetId:       ev.eventId,
         matchSource:    'invite',
         score:          null,
-        evidence:       ev.summary.slice(0, 200),
+        evidence:       evTitle.slice(0, 200),
         createdAt:      now,
       });
       inviteMatches += 1;
@@ -269,13 +273,13 @@ async function linkVectorEventsNode(s: S): Promise<Partial<S>> {
   const hi = new Date(Math.max(...candidates.map(e => e.receivedAt.getTime())) + EVENT_VECTOR_WINDOW_DAYS * 86400_000);
   const events = await db.collection('calendar_events').find(
     { startsAt: { $gte: lo, $lte: hi } },
-    { projection: { _id: 0, eventId: 1, summary: 1, description: 1, location: 1, startsAt: 1 } },
+    { projection: { _id: 0, eventId: 1, title: 1, description: 1, location: 1, startsAt: 1 } },
   ).toArray() as unknown as EventRecord[];
   if (events.length === 0) return {};
 
   // Embed emails + events in one batch each.
   const emailTexts = candidates.map(e => buildEmailLinkText({ subject: e.subject, bodyText: e.bodyText }));
-  const eventTexts = events.map(v => buildEventLinkText({ summary: v.summary, description: v.description ?? null, location: v.location ?? null }));
+  const eventTexts = events.map(v => buildEventLinkText({ summary: v.title ?? '', description: v.description ?? null, location: v.location ?? null }));
 
   let emailVecs: number[][];
   let eventVecs: number[][];
@@ -311,7 +315,7 @@ async function linkVectorEventsNode(s: S): Promise<Partial<S>> {
         targetId:       bestEvent.eventId,
         matchSource:    'vector',
         score:          Number(best.toFixed(4)),
-        evidence:       bestEvent.summary.slice(0, 200),
+        evidence:       (bestEvent.title ?? '').slice(0, 200),
         createdAt:      now,
       });
       vectorMatches += 1;

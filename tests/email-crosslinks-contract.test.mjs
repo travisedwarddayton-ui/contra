@@ -85,6 +85,16 @@ describe('D21 — Invoice candidate extraction', () => {
     assert.equal(extractInvoiceCandidates(body).length, 0,
       'plain numbers must not be misread as invoice references');
   });
+  it('matches Holded live-corpus F260001 separator-less format', async () => {
+    // Live-test 2026-05-12: 28 of 127 transactions in Travis's Mongo
+    // use the Spanish A/R "F" + YYNNNN format (e.g., F260001, F260029)
+    // without any separator. The original separator-required regex
+    // matched 0 of them.
+    const { extractInvoiceCandidates } = await import('../src/agents/email/cross-link.ts');
+    const refs = extractInvoiceCandidates('Adjunto factura F260001 y la posterior F260029.');
+    assert.ok(refs.includes('F260001'), `missing F260001: got ${refs.join(',')}`);
+    assert.ok(refs.includes('F260029'), `missing F260029: got ${refs.join(',')}`);
+  });
 });
 
 describe('D22 — Amount extraction (EU + US notation)', () => {
@@ -104,12 +114,9 @@ describe('D22 — Amount extraction (EU + US notation)', () => {
 });
 
 describe('D23 — Invite detection + prefix stripping', () => {
-  it('isInviteEmail catches Google calendar senders + "Invitation:" subject', async () => {
+  it('isInviteEmail is subject-first (sender alone NOT enough)', async () => {
     const { isInviteEmail } = await import('../src/agents/email/cross-link.ts');
-    assert.equal(
-      isInviteEmail({ fromAddress: 'calendar-notification@google.com', subject: 'Hello' }),
-      true,
-    );
+    // Subject-driven matches — true regardless of sender.
     assert.equal(
       isInviteEmail({ fromAddress: 'someone@example.com', subject: 'Invitation: Q4 review' }),
       true,
@@ -118,6 +125,15 @@ describe('D23 — Invite detection + prefix stripping', () => {
       isInviteEmail({ fromAddress: 'someone@example.com', subject: 'Updated invitation: Q4 review' }),
       true,
     );
+    // Live-test 2026-05-12: Google's "daily agenda" email shares the
+    // calendar-notification sender but is NOT an invite. Sender alone
+    // must NOT pass.
+    assert.equal(
+      isInviteEmail({ fromAddress: 'calendar-notification@google.com', subject: 'You have no events scheduled today.' }),
+      false,
+      'daily-agenda email must not be misclassified as invite',
+    );
+    // Plain non-invite stays false.
     assert.equal(
       isInviteEmail({ fromAddress: 'colleague@example.com', subject: 'Quick chat about Q4' }),
       false,
@@ -219,6 +235,26 @@ describe('D27 — Gmail MCP exposes the three γ query tools', () => {
       assert.match(src, new RegExp(`registerTool\\(\\s*['"]${tool}['"]`),
         `Gmail MCP must register the ${tool} tool`);
     }
+  });
+});
+
+describe('D28b — crosslink-graph reads the canonical CalendarEvent shape', () => {
+  it('uses event.title (NOT Google\'s "summary") — projection + property access', async () => {
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(
+      '/Users/travisdayton/code/contra/src/agents/email/crosslink-graph.ts',
+      'utf8',
+    );
+    // Live-test 2026-05-12: assuming `summary` (Google API name) for the
+    // canonical field — which is `title` — crashed γ with "Cannot read
+    // properties of undefined (reading 'slice')" on the first event in
+    // the date window. Pin the right field name.
+    assert.doesNotMatch(src, /\bev\.summary\b/,
+      'crosslink-graph must NOT read ev.summary — canonical field is `title`');
+    assert.doesNotMatch(src, /\bbestEvent\.summary\b/,
+      'crosslink-graph must NOT read bestEvent.summary — canonical field is `title`');
+    assert.match(src, /title:\s*1/,
+      'Mongo projection must include `title: 1` (not `summary: 1`)');
   });
 });
 

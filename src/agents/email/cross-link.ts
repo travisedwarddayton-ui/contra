@@ -51,6 +51,11 @@ import {
  */
 const INVOICE_PATTERNS: RegExp[] = [
   /\bF[-/]?\d{4}[-/]\d{3,6}\b/gi,                 // F-2026-1234, F2026/0123
+  // Holded / Spanish A/R live-corpus format: F260001 (6-8 digits, no
+  // separator — F + YYMMSS or F + YYNNNN). Live-test 2026-05-12 found
+  // 28 of 127 transactions match this shape; the separator-required
+  // pattern above caught 0 of them.
+  /\bF\d{6,8}\b/g,
   /\b(FAC|FRA|FACT|FACTURA)[-/.]?\d{3,8}\b/gi,    // FAC-1234, FACTURA1234
   /\b(INV|INVOICE)[-/.]?\d{3,10}\b/gi,            // INV-1234, INV/12345
   /\b[A-C][-/]\d{4,8}\b/gi,                       // A-1234, B/12345
@@ -229,10 +234,12 @@ export function isInviteEmail(args: {
   fromAddress: string;
   subject:     string;
 }): boolean {
-  const addr = (args.fromAddress ?? '').toLowerCase();
-  for (const pat of INVITE_SENDER_PATTERNS) {
-    if (addr.endsWith(pat) || addr === pat) return true;
-  }
+  // SUBJECT-FIRST detection. Live-test 2026-05-12 found the sender
+  // alone over-triggers: Google's daily-agenda email comes from
+  // calendar-notification@google.com with subject "You have no events
+  // scheduled today" — not an invite. Require the subject prefix as
+  // the necessary signal; sender list stays available for analytics
+  // but no longer gates linking on its own.
   for (const re of INVITE_SUBJECT_PATTERNS) {
     if (re.test(args.subject ?? '')) return true;
   }
