@@ -226,10 +226,12 @@ const CALENDAR_TOOLS: Tool[] = [
       'BUILD THE DAG. Run the week-engineering planner over the user\'s open commitments, action items, ' +
       'invoices with due dates, recurring patterns, and existing calendar events. Produces a structured ' +
       'WeekPlan (objectives → blocks → dependencies + per-block rationale) that has been programmatically ' +
-      'validated (no cycles, no overlap with real meetings, working-hours, deadline-respect, ≥ 20-char ' +
-      'rationale per block). Does NOT write to Google Calendar — you call reconcile_week(planId) for that. ' +
-      'Use this as step 1 of every REBUILD flow. Returns the plan + planId. The plan is also persisted to ' +
-      'Mongo so get_week_plan can retrieve it later.',
+      'validated (no cycles, no overlap with real meetings, working-hours, deadline-respect, same-day blocks, ' +
+      'per-kind duration bands, ≥ 20-char rationale per block). The plan is also persisted to Mongo so ' +
+      'get_week_plan can retrieve it later.\n\n' +
+      'Two response modes:\n' +
+      '  • Default (CALENDAR_LANGGRAPH unset): returns {planId, objectives, blocks, …}. Call reconcile_week(planId) next to apply.\n' +
+      '  • CALENDAR_LANGGRAPH=true: returns one of {outcome:"refused", reason}, {outcome:"pending_approval", threadId, planId, blockCount} (then call approve_week_plan), or {outcome:"applied", planId, finalStatus, apply, verify}.',
     input_schema: {
       type: 'object',
       properties: {
@@ -250,6 +252,24 @@ const CALENDAR_TOOLS: Tool[] = [
         week_start: { type: 'string', description: 'ISO 8601 — Monday 00:00 of the target week.' },
       },
       required: ['week_start'],
+    },
+  },
+  {
+    name: 'approve_week_plan',
+    description:
+      'Resume a CalendarPlanGraph thread paused at the approval gate. ONLY relevant when plan_week was called ' +
+      'with CALENDAR_LANGGRAPH=true and returned outcome="pending_approval" with a threadId. Pass approved=true ' +
+      'to apply the plan (graph runs apply_blocks → verify_post → audit_complete) or approved=false to record ' +
+      'the rejection in plan_audit without writing anything to Google Calendar. The proposed plan stays in ' +
+      'week_plans with status=proposed regardless, so the user can revisit it.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        thread_id: { type: 'string', description: 'threadId returned by plan_week with outcome="pending_approval".' },
+        approved:  { type: 'boolean', description: 'true to apply the plan, false to reject.' },
+        reason:    { type: 'string',  description: 'Optional human-readable reason; flows into the plan_audit row.' },
+      },
+      required: ['thread_id', 'approved'],
     },
   },
   {
@@ -741,6 +761,45 @@ export async function executeTool(
       // The DAG-engineering call. Lives outside MCP because it reads
       // from per-tenant Mongo (commitments, action_items, transactions)
       // — the stdio MCP server has no DB creds.
+      //
+      // CALENDAR_LANGGRAPH=true routes through the new
+      // CalendarPlanGraph (15-node TargetStateReconciler instance with
+      // per-kind shape subgraphs and a human-in-the-loop approval
+      // gate). Default (off) keeps the v1 monolithic planWeek path so
+      // existing flows are unaffected during rollout.
+      if (process.env.CALENDAR_LANGGRAPH === 'true') {
+        const { invokePlanWeekGraph } = await import('./calendar/graph.js');
+        const r = await invokePlanWeekGraph({
+          tenantId:     tenantId as TenantId,
+          weekStartISO: String(input.week_start),
+          weekEndISO:   String(input.week_end),
+        });
+        if (r.refused) {
+          return { error: true, outcome: 'refused', reason: r.refused.reason, code: r.refused.code };
+        }
+        if (r.paused && r.pendingPlan) {
+          return {
+            outcome:     'pending_approval',
+            threadId:    r.threadId,
+            planId:      r.pendingPlan.planId,
+            weekStartISO: r.pendingPlan.weekStartISO,
+            blockCount:  r.pendingPlan.blockCount,
+            note:        'Plan written to week_plans with status=proposed. Surface to user and call approve_week_plan with approved=true to apply.',
+          };
+        }
+        if (r.applied) {
+          return {
+            outcome:     'applied',
+            threadId:    r.threadId,
+            planId:      r.applied.planId,
+            finalStatus: r.applied.finalStatus,
+            apply:       r.applied.apply,
+            verify:      r.applied.verify,
+          };
+        }
+        return { error: true, outcome: 'unknown', reason: 'graph completed without a recognised final state' };
+      }
+
       const { planWeek } = await import('./calendar/plan-week.js');
       const r = await planWeek({
         tenantId:     tenantId as TenantId,
@@ -760,6 +819,36 @@ export async function executeTool(
         signalsConsidered: r.plan.signalsConsidered,
         signalsDropped:    r.plan.signalsDropped,
       };
+    }
+
+    case 'approve_week_plan': {
+      // Resume a CalendarPlanGraph thread paused at approval_gate. The
+      // graph then runs apply_blocks → verify_post → audit_complete and
+      // returns the final apply result. Only meaningful when
+      // CALENDAR_LANGGRAPH=true was used to start the plan; calling
+      // this against a v1 plan is a no-op (v1 has no graph state).
+      const { resumePlanWeekGraph } = await import('./calendar/graph.js');
+      const r = await resumePlanWeekGraph({
+        tenantId: tenantId as TenantId,
+        threadId: String(input.thread_id),
+        decision: {
+          approved: Boolean(input.approved),
+          reason:   input.reason ? String(input.reason) : undefined,
+        },
+      });
+      if (r.refused) {
+        return { error: true, outcome: 'refused', reason: r.refused.reason, code: r.refused.code };
+      }
+      if (r.applied) {
+        return {
+          outcome:     'applied',
+          planId:      r.applied.planId,
+          finalStatus: r.applied.finalStatus,
+          apply:       r.applied.apply,
+          verify:      r.applied.verify,
+        };
+      }
+      return { outcome: 'unknown', threadId: r.threadId };
     }
 
     case 'get_week_plan': {

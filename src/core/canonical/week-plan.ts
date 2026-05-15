@@ -65,10 +65,37 @@ export type WeekBlockStatus =
   | 'skipped'      // explicitly dropped (failed validation, user-rejected)
   | 'conflicted';  // create_event refused due to overlap with another event
 
+/**
+ * Block kind taxonomy. Travis 2026-05-15 directive after the multi-day
+ * banner bug: the planner was emitting `[Mon 10:00, Sat 10:00]` for a
+ * phone call because the model conflated "schedule it sometime this
+ * week" with "stake out the whole window". The fix is to commit each
+ * objective to a kind BEFORE proposing [start, end] — and each kind has
+ * its own duration band that the tool schema enforces structurally.
+ *
+ * • call    — phone or video call. Discrete point-event.
+ * • meeting — scheduled human meeting. Slightly longer than a call.
+ * • focus   — deep work on one objective. The longest legitimate kind.
+ * • admin   — clearing a batch of small tasks (inbox, paperwork).
+ * • errand  — short physical or admin task.
+ * • review  — reviewing someone else's work / async approval.
+ *
+ * The CalendarPlanGraph routes each objective to a per-kind subgraph
+ * whose tool schema cannot emit a block outside its band. The validator
+ * is defense-in-depth, not the primary safety mechanism.
+ */
+export type BlockKind = 'call' | 'meeting' | 'focus' | 'admin' | 'errand' | 'review';
+
 export interface CanonicalWeekBlock {
   blockId:    string;
   objectiveId: string;        // FK → CanonicalWeekObjective.objectiveId
   title:      string;
+  /** What kind of work this block represents. Drives duration bands,
+   *  validator rules, and per-kind subgraph routing in
+   *  CalendarPlanGraph. Optional for backwards-compat — plans persisted
+   *  before kind taxonomy landed do not have it. New plans (planner
+   *  v2+) always set it. */
+  kind?:      BlockKind;
   startISO:   string;         // ISO 8601 with tz offset
   endISO:     string;
   /** Multi-line description rendered into the event:
@@ -212,7 +239,66 @@ export const WEEK_PLAN_MAX_BLOCKS = 12;
  *  rejection. */
 export const WEEK_PLAN_MIN_BLOCK_RATIONALE_CHARS = 20;
 
+/** Per-kind duration bands in minutes. Inclusive on both ends. The
+ *  CalendarPlanGraph's per-kind tool schemas pin durationMin to this
+ *  enum, so the LLM cannot return out-of-band durations. The validator
+ *  re-checks as defense-in-depth.
+ *
+ *  Travis 2026-05-15: derived from the multi-day banner incident. A
+ *  phone call is 15–60 min, not 6 days. The bands below are the smallest
+ *  set that still expresses everything a chief-of-staff plan needs. */
+export const KIND_DURATION_BANDS: Record<BlockKind, { minMinutes: number; maxMinutes: number; defaultMinutes: number }> = {
+  call:    { minMinutes: 15,  maxMinutes:  60,  defaultMinutes:  30 },
+  meeting: { minMinutes: 30,  maxMinutes:  90,  defaultMinutes:  60 },
+  focus:   { minMinutes: 60,  maxMinutes: 180,  defaultMinutes: 120 },
+  admin:   { minMinutes: 30,  maxMinutes:  90,  defaultMinutes:  60 },
+  errand:  { minMinutes: 15,  maxMinutes:  45,  defaultMinutes:  30 },
+  review:  { minMinutes: 30,  maxMinutes:  60,  defaultMinutes:  45 },
+};
+
+/** Hard maximum any single block may span, regardless of kind. The
+ *  per-kind bands above are tighter, but this is the chain-wide ceiling
+ *  the validator enforces independently. */
+export const WEEK_PLAN_MAX_BLOCK_MINUTES = 240;
+
 /** Default working hours (24h). The planner can override per-tenant
  *  if the prefs are set; for v1 we hard-code reasonable defaults. */
 export const WEEK_PLAN_DEFAULT_WORKDAY_START_HOUR = 8;
 export const WEEK_PLAN_DEFAULT_WORKDAY_END_HOUR   = 19;
+
+// ── Block-shape helpers ───────────────────────────────────────────────────
+
+/**
+ * Parse the LOCAL calendar date (YYYY-MM-DD) directly from an ISO 8601
+ * string with offset. Reads the date portion before the 'T' — does NOT
+ * convert to UTC, does NOT depend on the Node process timezone.
+ *
+ * For an ISO like "2026-05-18T19:00:00+02:00" returns "2026-05-18".
+ *
+ * Same approach as the existing localHM helper in plan-week.ts — by
+ * reading the literal characters we avoid the container-runs-UTC bug
+ * where `new Date(iso).toISOString().slice(0,10)` would shift a 19:00
+ * Madrid event into the next UTC day.
+ */
+export function localDateFromISO(iso: string): string | null {
+  if (typeof iso !== 'string') return null;
+  const m = iso.match(/^(\d{4}-\d{2}-\d{2})T/);
+  return m ? m[1] : null;
+}
+
+/** True iff start and end fall on the same local calendar day. Used by
+ *  the same-day validator to reject multi-day spans. */
+export function isSameLocalDay(startISO: string, endISO: string): boolean {
+  const s = localDateFromISO(startISO);
+  const e = localDateFromISO(endISO);
+  return s !== null && e !== null && s === e;
+}
+
+/** Duration in minutes between two ISO timestamps. Returns NaN if
+ *  either is malformed. */
+export function durationMinutes(startISO: string, endISO: string): number {
+  const s = new Date(startISO).getTime();
+  const e = new Date(endISO).getTime();
+  if (!Number.isFinite(s) || !Number.isFinite(e)) return NaN;
+  return (e - s) / 60_000;
+}
