@@ -31,6 +31,13 @@ services:
       # the host. Without this, Playwright's undici client picks the IPv6
       # record and fails with ENETUNREACH before it can even try IPv4.
       NODE_OPTIONS: --dns-result-order=ipv4first
+      # CalendarPlanGraph rollout (2026-05-15). When true, plan_week
+      # routes through src/agents/calendar/graph.ts (14-node
+      # TargetStateReconciler with per-kind shape subgraphs + HITL
+      # approval gate). When unset/false, plan_week stays on the v1
+      # monolithic plan-week.ts path. See approve_week_plan tool for
+      # resuming a thread paused at the approval gate.
+      CALENDAR_LANGGRAPH: "true"
     extra_hosts:
       # Mac/Windows Docker Desktop resolves host.docker.internal
       # automatically; this line is a no-op there. On Linux it's required
