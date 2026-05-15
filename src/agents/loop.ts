@@ -15,6 +15,37 @@ const DEFAULT_TOOL_TURNS = 8;
 // Friendly progress messages shown to the user while tools run
 // ---------------------------------------------------------------------------
 
+/**
+ * The set of tool names whose successful invocation must trigger a
+ * `calendar-changed` SSE event so the UI's calendar grid re-fetches.
+ *
+ * Direct-write tools (create / update / delete one event at a time)
+ * plus the planner-driven bulk tools added 2026-05-15:
+ *
+ *   • plan_week                  — under CALENDAR_LANGGRAPH=true this
+ *                                  may apply the plan inline
+ *                                  (outcome=applied) and the grid
+ *                                  must re-fetch.
+ *   • approve_week_plan          — resumes a paused graph; the
+ *                                  resumed run writes to Google Calendar.
+ *   • reconcile_week             — direct-apply path used by the
+ *                                  legacy chat prompt on "yes".
+ *   • purge_self_authored_events — bulk delete used by the rebuild flow.
+ *
+ * Adding a new tool that mutates Google Calendar? Add it here. The
+ * contract test in tests/email-ingest-pipeline.test.mjs sister suite
+ * (tests/calendar-plan-graph.test.mjs would be a fit too) should pin
+ * the set so additions don't silently regress.
+ */
+const CALENDAR_MUTATING_TOOLS: ReadonlySet<string> = new Set([
+  'create_calendar_event',
+  'update_calendar_event',
+  'plan_week',
+  'approve_week_plan',
+  'reconcile_week',
+  'purge_self_authored_events',
+]);
+
 const TOOL_MESSAGES: Record<string, string> = {
   get_recent_emails:       'Fetching recent emails...',
   search_emails:           'Searching emails...',
@@ -303,11 +334,19 @@ export async function runAgentStream(
         // Side-effect notifications. When a tool MUTATES state the user
         // is looking at, emit a stream event so the UI can re-fetch
         // immediately instead of waiting for the agent's prose to land.
+        //
         // Travis 2026-05-12: "the agent shall update the actual calendar
         // widget! not just respond with dates via chat" — without this
         // emit the calendar grid kept showing 0 events after the agent
         // wrote a real event to Google Calendar.
-        if (!didError && (block.name === 'create_calendar_event' || block.name === 'update_calendar_event')) {
+        //
+        // Travis 2026-05-15: the original emit list missed the planner-
+        // driven mutations (plan_week / approve_week_plan / reconcile_week
+        // / purge_self_authored_events). Those tools delete and create
+        // many events in one call, but the grid stayed stale until the
+        // next manual refresh. Widening the set so every tool that
+        // touches Google Calendar triggers the UI to re-fetch.
+        if (!didError && CALENDAR_MUTATING_TOOLS.has(block.name)) {
           onEvent({ type: 'calendar-changed', tool: block.name });
         }
 
