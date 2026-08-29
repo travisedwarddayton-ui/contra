@@ -112,6 +112,8 @@ async function openAgent(agentId) {
     renderDocumentChatView();
   } else if (agentId === 'calendar') {
     renderCalendarAgentView();
+  } else if (agentId === 'spain_autonomo') {
+    await renderSpainAutonomoView();
   } else {
     renderChatView();
     // Restore the saved conversation BEFORE firing the auto-brief. The
@@ -1138,6 +1140,201 @@ async function sendDraft() {
 }
 
 /* ─── Standard chat view ─────────────────────────────────────────────────── */
+/* Render one ontology-graph card (QueryChartSpec) from the gov ingest. */
+function renderQueryCard(c) {
+  const box = (inner) => `<div style="background:#fff;border-radius:8px;padding:12px 14px;margin-bottom:10px;box-shadow:0 1px 3px rgba(0,0,0,.06)">${inner}</div>`;
+  if (c.type === 'status_kpi') {
+    const col = ({ ok: '#16a34a', warn: '#d97706', bad: '#dc2626', idle: '#999' })[c.severity] || '#555';
+    return box(`<div style="font-size:12px;color:#888">${esc(c.title)}</div><div style="font-size:18px;font-weight:700;color:${col}">${esc(c.status || '')}</div>${c.subtitle ? `<div style="font-size:12px;color:#666;margin-top:2px">${esc(c.subtitle)}</div>` : ''}`);
+  }
+  if (c.type === 'kpi') {
+    return box(`<div style="font-size:12px;color:#888">${esc(c.title)}</div><div style="font-size:24px;font-weight:700">${esc(String(c.value ?? ''))}${c.unit ? ' ' + esc(c.unit) : ''}</div>${c.subtitle ? `<div style="font-size:12px;color:#888">${esc(c.subtitle)}</div>` : ''}`);
+  }
+  if (c.type === 'table') {
+    const head = (c.columns || []).map(h => `<th style="text-align:left;padding:4px 8px;border-bottom:1px solid #eee;font-size:12px;color:#888">${esc(h)}</th>`).join('');
+    const rows = (c.rows || []).slice(0, 25).map(r => `<tr>${(r || []).map(cell => `<td style="padding:4px 8px;border-bottom:1px solid #f3f3f3;font-size:13px">${esc(String(cell))}</td>`).join('')}</tr>`).join('');
+    return box(`<div style="font-weight:600;font-size:13px;margin-bottom:6px">${esc(c.title)}</div><table style="width:100%;border-collapse:collapse">${head ? `<thead><tr>${head}</tr></thead>` : ''}<tbody>${rows}</tbody></table>`);
+  }
+  return box(`<div style="font-weight:600;font-size:13px">${esc(c.title)}</div><div style="font-size:12px;color:#888">${esc(c.type)}</div>`);
+}
+
+/* Unified Spanish Admin Profile (expat-admin-profile.schema v1.0.0) renderer —
+   the single-page primary-contact view: key IDs · action queue · system health. */
+function sevColor(s) { return ({ critical: '#dc2626', warn: '#d97706', unknown: '#6b7280', info: '#2563eb' })[s] || '#888'; }
+function statusColor(s) { return ({ ok: '#16a34a', partial: '#d97706', blocked: '#dc2626', probe_only: '#6b7280', not_attempted: '#9ca3af' })[s] || '#888'; }
+function renderAdminProfile(p) {
+  if (!p) return '';
+  if (p.error) return `<div style="color:#d97706;font-size:12px">Admin profile: ${esc(p.error)}</div>`;
+  const box = (t, inner) => `<div style="background:#fff;border-radius:8px;padding:12px 14px;margin-bottom:10px;box-shadow:0 1px 3px rgba(0,0,0,.06)"><div style="font-weight:700;font-size:13px;margin-bottom:8px">${t}</div>${inner}</div>`;
+  const ki = (p.summary && p.summary.keyIdentifiers) || {};
+  const kid = (label, f) => `<div style="display:inline-block;margin:0 18px 8px 0;vertical-align:top"><div style="font-size:11px;color:#888">${esc(label)}</div><div style="font-size:14px;font-weight:600">${esc((f && f.value) || '—')}${trustBadge(f && f.trust)}</div></div>`;
+  let h = '';
+  h += box('🔑 Key identifiers',
+    kid('NIF', ki.nif) + kid('NUSS (SSN)', ki.nuss) + kid('TIE', ki.tieNumber) +
+    kid('Licencia', ki.drivingLicenseNumber) + kid('T. Sanitaria', ki.healthCardCip) + kid('Padrón', ki.padronMunicipality));
+  const items = (p.summary && p.summary.actionItems) || [];
+  h += box(`⚡ Action queue (${items.length})`, items.map(a => {
+    const col = sevColor(a.severity);
+    const due = a.dueDate ? `due ${a.dueDate}${a.daysUntil != null ? ` · ${a.daysUntil}d` : ''}` : '';
+    return `<div style="border-left:3px solid ${col};padding:5px 0 5px 10px;margin-bottom:6px">
+      <div style="font-size:13px;font-weight:600">${esc(a.title)}</div>
+      <div style="font-size:11px;color:#888"><span style="color:${col};font-weight:700;text-transform:uppercase">${esc(a.severity)}</span> · ${esc(a.system)} · ${esc(a.kind)}${due ? ' · ' + esc(due) : ''}${trustBadge(a.trust)}</div>
+    </div>`;
+  }).join('') || '<div style="color:#16a34a;font-size:12px">No items.</div>');
+  const ss = (p.summary && p.summary.systemStatus) || [];
+  h += box('🗺️ System status', ss.map(s => {
+    const col = statusColor(s.status);
+    const ratio = s.parsedRatio != null ? ` · ${Math.round(s.parsedRatio * 100)}% parsed` : '';
+    return `<div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #f4f4f5;font-size:13px"><span>${esc(s.system)}</span><span style="color:${col};font-weight:600">${esc(s.status)}${ratio}</span></div>`;
+  }).join(''));
+  const cc = (p.summary && p.summary.crossChecks) || [];
+  if (cc.length) h += box('🔗 Cross-checks', cc.map(c => `<div style="font-size:12px;padding:3px 0"><b>${esc(c.check)}</b>: <span style="color:#6b7280">${esc(c.status)}</span> — ${esc(c.detail)}</div>`).join(''));
+  return h;
+}
+
+/* Trust-tagged AEAT profile (schemaVersion 1.0.0) renderer. */
+function trustBadge(t) {
+  if (!t) return '';
+  const c = ({ confirmed: '#16a34a', inferred: '#d97706', unparsed: '#9ca3af' })[t] || '#9ca3af';
+  return `<span style="font-size:10px;font-weight:700;color:${c};border:1px solid ${c};border-radius:4px;padding:1px 5px;margin-left:6px;text-transform:uppercase">${esc(t)}</span>`;
+}
+function pField(label, val, trust, note) {
+  return `<div style="padding:6px 0;border-bottom:1px solid #f4f4f5">
+    <span style="font-size:12px;color:#888">${esc(label)}</span>
+    <div style="font-size:14px;font-weight:600">${esc(val === null || val === undefined || val === '' ? '—' : val)}${trustBadge(trust)}</div>
+    ${note ? `<div style="font-size:11px;color:#9ca3af;margin-top:2px;line-height:1.35">${esc(note)}</div>` : ''}
+  </div>`;
+}
+function renderAeatProfile(p) {
+  if (!p) return '';
+  if (p.error) return `<div style="color:#d97706;font-size:12px">AEAT profile: ${esc(p.error)}</div>`;
+  const sec = (title, inner) => `<div style="background:#fff;border-radius:8px;padding:12px 14px;margin-bottom:10px;box-shadow:0 1px 3px rgba(0,0,0,.06)"><div style="font-weight:700;font-size:13px;margin-bottom:4px">${title}</div>${inner}</div>`;
+  const id = p.identity || {}, a = p.aeatStatus || {}, ph = p.pipelineHealth || {};
+  let h = '';
+  h += sec('🪪 Identity', [
+    pField('NIF', id.nif && id.nif.value, id.nif && id.nif.trust, id.nif && id.nif.note),
+    pField('ID type', id.idType),
+    pField('Full name', id.fullName && id.fullName.value, id.fullName && id.fullName.trust),
+    pField('Nationality', id.nationality && id.nationality.country, id.nationality && id.nationality.trust),
+    pField('Tax residency', id.taxResidency && (id.taxResidency.fromDate ? `${id.taxResidency.country} (from ${id.taxResidency.fromDate})` : id.taxResidency.country), id.taxResidency && id.taxResidency.trust, id.taxResidency && id.taxResidency.note),
+    id.cert ? pField('Certificate', `valid · ${id.cert.daysRemaining} days left · unlocks ${(id.cert.unlocks || []).join(', ')}`, id.cert.valid ? 'confirmed' : 'inferred') : '',
+  ].join(''));
+  const b = (p.addresses || {}).business;
+  if (b) h += sec('📍 Business address', pField('', `${b.street}, ${b.postal} ${b.city} (${b.province})`, b.trust));
+  h += sec('🏛️ AEAT status', [
+    pField('Tax regime', a.taxRegime && a.taxRegime.value, a.taxRegime && a.taxRegime.trust, a.taxRegime && a.taxRegime.note),
+    pField('Debt — has aplazamiento', a.debt ? (a.debt.hasAplazamiento ? 'yes' : 'no') : null, a.debt && a.debt.trust, a.debt && a.debt.note),
+    pField('VIES operator (Modelo 349)', a.vies ? (a.vies.active ? 'active' : 'not registered') : null, a.vies && a.vies.trust),
+  ].join(''));
+  if ((p.obligations || []).length) {
+    h += sec('📅 Obligations', p.obligations.map(o => pField(`${o.code} — ${o.title || ''}`, `due ${o.dueDate} · ${o.daysUntilDue}d · ${o.severity}`, o.trust)).join(''));
+  }
+  const bk = (p.eligibility || {}).beckham;
+  if (bk) h += sec('🎯 Beckham eligibility', pField('Conclusion', `${bk.conclusion} (confidence: ${bk.confidence})`) + (bk.blockers || []).map(x => `<div style="font-size:11px;color:#9ca3af;margin-top:2px">• ${esc(x)}</div>`).join(''));
+  h += sec('🔧 Pipeline health',
+    pField('Cert accepted', ph.certAccepted ? 'yes' : 'no') +
+    pField('Parsed', `${ph.parsedCount} / ${ph.attemptCount} endpoints`) +
+    (ph.failedSources || []).map(f => `<div style="font-size:11px;color:#dc2626;margin-top:2px">✗ ${esc(f.kind)}: ${esc(f.error)}</div>`).join(''));
+  return h;
+}
+
+/* Régimen / IAE epígrafe form — AEAT gates these behind a signed trámite, so
+   the taxpayer confirms them here; feeds the profile + lever audit. */
+function renderRegimenCard(input) {
+  input = input || {};
+  const irpf = ['', 'Estimación directa simplificada', 'Estimación directa normal', 'Estimación objetiva (módulos)', 'Régimen especial impatriados (Beckham — Modelo 151)'];
+  const iva = ['', 'Régimen general', 'Recargo de equivalencia', 'Régimen simplificado (módulos)', 'Exento / no sujeto'];
+  const opt = (v, sel) => `<option value="${esc(v)}"${v === sel ? ' selected' : ''}>${esc(v || '— selecciona —')}</option>`;
+  const fld = (label, inner) => `<label style="font-size:12px;color:#666;display:block">${label}${inner}</label>`;
+  return `<div style="background:#fff;border-radius:8px;padding:12px 14px;margin-bottom:10px;box-shadow:0 1px 3px rgba(0,0,0,.06)">
+    <div style="font-weight:700;font-size:13px;margin-bottom:8px">⚙️ Tu régimen fiscal <span style="font-weight:400;color:#999;font-size:11px">— AEAT lo oculta tras un trámite firmado; confírmalo aquí</span></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      ${fld('Régimen IRPF', `<select id="rg-irpf" class="form-input" style="width:100%;margin-top:3px">${irpf.map(v => opt(v, input.regimenIrpf)).join('')}</select>`)}
+      ${fld('Régimen IVA', `<select id="rg-iva" class="form-input" style="width:100%;margin-top:3px">${iva.map(v => opt(v, input.regimenIva)).join('')}</select>`)}
+      ${fld('Epígrafe IAE', `<input id="rg-iae" class="form-input" style="width:100%;margin-top:3px" value="${esc(input.iaeEpigrafe || '')}" placeholder="p.ej. 763 — Programadores">`)}
+      ${fld('Fecha de alta', `<input id="rg-alta" type="date" class="form-input" style="width:100%;margin-top:3px" value="${esc(input.altaDate || '')}">`)}
+    </div>
+    <button class="btn btn-primary btn-sm" id="rg-save" style="margin-top:10px">Guardar régimen</button>
+    <span id="rg-status" style="font-size:12px;margin-left:8px"></span>
+  </div>`;
+}
+
+/* ─── Spain Autónomo: deterministic dashboard of alerts + chat ──────────── */
+async function renderSpainAutonomoView() {
+  renderChatView();                                  // chat header + messages + input wiring
+  const msgs = document.getElementById('chat-messages');
+  if (!msgs) return;
+  const dash = document.createElement('div');
+  dash.id = 'spain-dash';
+  dash.style.cssText = 'padding:6px 2px 10px';
+  dash.innerHTML = '<div class="spain-loading" style="color:#888;font-size:13px">Cargando alertas…</div>';
+  msgs.appendChild(dash);
+  await loadSpainAlerts();                            // deterministic — replaces the LLM auto-brief
+}
+
+async function loadSpainAlerts() {
+  const dash = document.getElementById('spain-dash');
+  if (!dash) return;
+  let data;
+  try {
+    data = await apiFetch('/api/integrations/spain_autonomo/alerts?lang=' + encodeURIComponent(navigator.language || 'en'));
+  } catch (e) {
+    dash.innerHTML = `<div style="color:#dc2626">No se pudieron cargar las alertas: ${esc(e.message)}</div>`;
+    return;
+  }
+  const sev = { critical: '#dc2626', warning: '#d97706', info: '#2563eb', ok: '#16a34a' };
+  const cards = (data.alerts || []).map(a => `
+    <div style="border-left:4px solid ${sev[a.severity] || '#888'};background:#fff;border-radius:8px;padding:12px 14px;margin-bottom:10px;box-shadow:0 1px 3px rgba(0,0,0,.06)">
+      <div style="font-weight:600;font-size:14px;margin-bottom:4px">${esc(a.icon)} ${esc(a.title)}</div>
+      <div style="font-size:13px;color:#555;line-height:1.45">${esc(a.detail)}</div>
+      ${a.action ? `<button class="btn btn-primary btn-sm spain-act" style="margin-top:8px" data-kind="${esc(a.action.kind)}" data-prompt="${esc(a.action.prompt || '')}">${esc(a.action.label)}</button>` : ''}
+    </div>`).join('');
+  const graphCards = (data.graph && Array.isArray(data.graph.cards)) ? data.graph.cards.map(renderQueryCard).join('') : '';
+  const graphSection = graphCards
+    ? `<div style="font-weight:700;font-size:14px;margin:18px 0 10px">📊 Tu situación fiscal — datos AEAT</div>${graphCards}`
+    : (data.graph && data.graph.error ? `<div style="color:#d97706;font-size:12px;margin-top:12px">Ingesta: ${esc(data.graph.error)}</div>` : '');
+  let regInput = {};
+  try { regInput = await apiFetch('/api/integrations/spain_autonomo/profile-input'); } catch { /* no input yet */ }
+  const adminSection = data.adminProfile
+    ? `<div style="font-weight:800;font-size:16px;margin:2px 0 12px">🇪🇸 Perfil unificado — punto de contacto único</div>${renderAdminProfile(data.adminProfile)}`
+    : '';
+  const aeatSection = data.aeatProfile
+    ? `<details style="margin-top:14px"><summary style="font-weight:700;font-size:14px;cursor:pointer">🏛️ Detalle AEAT — schema ${esc((data.aeatProfile.schemaVersion) || '1.0.0')}</summary><div style="margin-top:10px">${renderAeatProfile(data.aeatProfile)}</div></details>`
+    : '';
+  const profileCards = (data.profile && Array.isArray(data.profile.cards)) ? data.profile.cards.map(renderQueryCard).join('') : '';
+  const profileSection = profileCards
+    ? `<details style="margin-top:10px"><summary style="font-weight:700;font-size:14px;cursor:pointer">🗂️ Datos en bruto${data.profile.summary ? ` — ${esc(data.profile.summary)}` : ''}</summary><div style="margin-top:10px">${profileCards}</div></details>`
+    : '';
+  dash.innerHTML =
+    `${adminSection}
+     ${cards ? `<div style="margin-top:8px">${cards}</div>` : ''}
+     ${renderRegimenCard(regInput)}
+     ${aeatSection}
+     ${profileSection}
+     <div id="cred-form-area" style="margin-top:8px"></div>`;
+  dash.querySelectorAll('.spain-act').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.kind === 'upload-cert') handleAgentConnect('spain_autonomo');
+      else if (btn.dataset.kind === 'chat' && btn.dataset.prompt) handleSend(btn.dataset.prompt, false);
+    });
+  });
+  const rgSave = document.getElementById('rg-save');
+  if (rgSave) rgSave.addEventListener('click', async () => {
+    const status = document.getElementById('rg-status');
+    const body = {
+      regimenIrpf: document.getElementById('rg-irpf').value,
+      regimenIva:  document.getElementById('rg-iva').value,
+      iaeEpigrafe: document.getElementById('rg-iae').value,
+      altaDate:    document.getElementById('rg-alta').value,
+    };
+    try {
+      await apiFetch('/api/integrations/spain_autonomo/profile-input', { method: 'POST', body: JSON.stringify(body) });
+      status.textContent = '✓ Guardado'; status.style.color = '#16a34a';
+      loadSpainAlerts();   // reload so taxRegime shows [confirmed]
+    } catch (e) { status.textContent = 'Error: ' + e.message; status.style.color = '#dc2626'; }
+  });
+}
+
 function renderChatView() {
   const main = document.getElementById('main-area');
   main.innerHTML = `
@@ -2325,6 +2522,12 @@ async function handleAgentConnect(id) {
     if (area) area.innerHTML = `<div style="color:#b91c1c">Failed to start configuration: ${esc(err.message)}</div>`;
     return;
   }
+  // Cert-based connect (e.g. Spain Autónomo, status 'cert-required'): the cert
+  // upload IS the connection — render the .p12 form whenever a certPrompt is present.
+  if (res.certPrompt) {
+    showAgentCertForm(id, res.certPrompt);
+    return;
+  }
   if (res.status === 'connected') {
     // Some agents (Holded today) attach an optional inline second step —
     // e.g. digital-cert upload. Handle that before closing the wizard.
@@ -2474,6 +2677,29 @@ function showAgentCertForm(id, certPrompt) {
     </div>
   `;
 
+  // Spanish certs are commonly issued with passphrase = the holder's NIE/NIF,
+  // which is also embedded in the file name (e.g. "CERTIFICADO_12345678Z.p12").
+  // Auto-fill the passphrase from the file name using the same NIE/NIF pattern
+  // the backend cert parser uses. The user can still override it.
+  const nieFromName = (name) => {
+    const m = String(name || '').match(/([A-Z]?\d{7,8}[A-Z]|[A-Z]\d{7}[A-Z0-9])/i);
+    return m ? m[1].toUpperCase() : '';
+  };
+  (function autofillPassphraseFromFilename() {
+    const fileField = fields.find(f => f.type === 'file');
+    const passField = fields.find(f => f.type === 'password' || f.type === 'text');
+    if (!fileField || !passField) return;
+    const fileInput = document.getElementById(`cert-${id}-${fileField.key}`);
+    const passInput = document.getElementById(`cert-${id}-${passField.key}`);
+    fileInput?.addEventListener('change', () => {
+      const nie = nieFromName(fileInput.files?.[0]?.name);
+      if (nie && passInput && (!passInput.value || passInput.dataset.autofilled === '1')) {
+        passInput.value = nie;
+        passInput.dataset.autofilled = '1';
+      }
+    });
+  })();
+
   const closeWizard = async (toastMsg) => {
     showToast(toastMsg, 'success');
     await refreshAfterConnect();
@@ -2497,9 +2723,10 @@ function showAgentCertForm(id, certPrompt) {
     if (!file) {
       errBox.textContent = 'Choose a .p12 or .pfx file first.'; errBox.style.display = 'block'; return;
     }
-    const passphrase = (passInput?.value || '').trim();
+    let passphrase = (passInput?.value || '').trim();
+    if (!passphrase) passphrase = nieFromName(file.name);   // default: NIE parsed from the file name
     if (!passphrase) {
-      errBox.textContent = 'Enter the certificate passphrase.'; errBox.style.display = 'block'; return;
+      errBox.textContent = 'Enter the certificate passphrase (or rename the file to include the NIE).'; errBox.style.display = 'block'; return;
     }
     btn.disabled = true; btn.textContent = 'Attaching…';
     try {
@@ -2519,7 +2746,7 @@ function showAgentCertForm(id, certPrompt) {
         body: JSON.stringify({ pfxBase64, passphrase }),
       });
       if (r.status === 'error') throw new Error(r.message || 'Attach failed.');
-      const meta = r.metadata || {};
+      const meta = r.cert || r.metadata || {};
       const expiry = meta.validTo ? new Date(meta.validTo).toLocaleDateString() : '';
       closeWizard(`Connected ${intg?.name || id} — cert valid until ${expiry}.`);
     } catch (err) {

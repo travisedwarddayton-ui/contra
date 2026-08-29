@@ -55,6 +55,8 @@ import type { CanonicalEmail, CanonicalAttachment } from '../../core/canonical/e
 import { parseAttachment, composeAttachmentsText } from '../../core/email/attachment-parsers/dispatch.js';
 import { htmlToText } from '../../core/email/html-to-text.js';
 import { embedEmailsBatch } from '../../core/email/embed-email.js';
+import * as composio from './composio.js';
+import { emailsCol } from '../../core/db/mongo.js';
 export type { CanonicalEmail } from '../../core/canonical/email.js';
 
 /** Concurrency cap for fan-out Gmail API calls. Stays well inside the
@@ -595,13 +597,28 @@ export async function invokeSendReply(
   replyToMessageId: string,
   body: string,
 ): Promise<{ sentMessageId: string; threadId: string }> {
-  const r = await ensureFreshTokenInMcpConfig(tenantId);
-  if (!r.ok) throw new Error(`Cannot send reply: ${r.reason}`);
-
   // Strip the 'gmail:' namespace if the caller passed a CanonicalEmail.messageId.
   const providerId = replyToMessageId.startsWith('gmail:')
     ? replyToMessageId.slice('gmail:'.length)
     : replyToMessageId;
+
+  // Composio-connected Gmail has no Contra OAuth token — send via Composio.
+  if (composio.GMAIL_CONFIGURED()) {
+    const col = await emailsCol(String(tenantId));
+    const email = await col.findOne({ messageId: { $in: [replyToMessageId, providerId, `gmail:${providerId}`] } });
+    if (!email?.threadId || !email?.fromAddress) {
+      throw new Error('Cannot send reply: original message not found in store (thread/recipient unknown)');
+    }
+    const sent = await composio.replyToThread(String(tenantId), {
+      thread_id: String(email.threadId),
+      recipient_email: String(email.fromAddress),
+      message_body: body,
+    });
+    return { sentMessageId: sent.id, threadId: sent.threadId };
+  }
+
+  const r = await ensureFreshTokenInMcpConfig(tenantId);
+  if (!r.ok) throw new Error(`Cannot send reply: ${r.reason}`);
 
   const result: any = await callToolForTenant(
     tenantId,

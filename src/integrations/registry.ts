@@ -55,6 +55,21 @@ export const INTEGRATION_CATALOG: IntegrationMeta[] = [
     docsUrl: 'https://developers.holded.com/',
   },
 
+  {
+    id: 'spain_autonomo',
+    name: 'Spain Autónomo',
+    icon: '🇪🇸',
+    description: 'Your Spanish digital certificate (FNMT-RCM .p12) — unlocks AEAT/Hacienda, DEHU notifications, and Verifactu for the agents.',
+    // Cert-upload connect: /api/integrations/spain_autonomo/connect returns the
+    // .p12 upload form; the cert is stored per-tenant in Valkey (encrypted).
+    authType: 'agent',
+    category: 'finance',
+    comingSoon: false,
+    onboardingComplexity: 'instant',
+    countryHint: 'ES',
+    tags: ['spain', 'españa', 'autónomo', 'aeat', 'hacienda', 'certificado', 'fnmt', 'verifactu', 'tax'],
+  },
+
   // ─── Tax (US-first) ───────────────────────────────────────────────────────
   {
     id: 'turbotax',
@@ -491,9 +506,16 @@ export async function getMarketplaceView(
   // (cached app.js, third-party consumer of the same endpoint) still
   // gets the right top-of-pane order. Within "featured" and "rest"
   // buckets we preserve catalog declaration order as the tiebreaker.
+  // Visibility whitelist — only these integrations appear in the pane.
+  // Override with VISIBLE_INTEGRATIONS=comma,separated,ids in env.
+  const visible = new Set(
+    (process.env.VISIBLE_INTEGRATIONS ?? 'gmail,google_calendar,outlook,spain_autonomo')
+      .split(',').map(s => s.trim()).filter(Boolean),
+  );
+  const catalog = INTEGRATION_CATALOG.filter(m => visible.has(m.id));
   const ordered = [
-    ...INTEGRATION_CATALOG.filter(m => m.featured),
-    ...INTEGRATION_CATALOG.filter(m => !m.featured),
+    ...catalog.filter(m => m.featured),
+    ...catalog.filter(m => !m.featured),
   ];
 
   return ordered.map<MarketplaceIntegrationView>((meta) => {

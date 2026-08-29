@@ -3,6 +3,7 @@ import { emailsCol, getTenantDb } from '../core/db/mongo.js';
 import { graphQuery } from '../core/db/graph.js';
 import { generateQueryEmbedding } from '../core/embeddings.js';
 import { liveInbox } from './live-email.js';
+import { getSpainCertStatus } from '../core/spain/cert-storage.js';
 import { invokeCreateEvent, GCAL_MCP_SERVER_NAME } from './google-calendar/graph.js';
 import { callToolForTenant } from '../core/agents/mcp.js';
 import type { TenantId } from '../core/types/branded.js';
@@ -420,12 +421,24 @@ const PRESENTATION_TOOLS: Tool[] = [
 // Tool registry — integration slug → tool array
 // ---------------------------------------------------------------------------
 
+const SPAIN_TOOLS: Tool[] = [
+  {
+    name: 'spain_cert_status',
+    description:
+      'Get the holder\'s Spanish digital certificate (FNMT-RCM / CERES) status: ' +
+      'subject, subjectNif (NIF/NIE), issuer, validFrom, validTo, daysUntilExpiry, isExpired, hasPrivateKey. ' +
+      'Call this FIRST before rendering the certificate dashboard. Returns {connected:false} if no certificate is uploaded.',
+    input_schema: { type: 'object', properties: {}, required: [] },
+  },
+];
+
 const TOOLS_BY_INTEGRATION: Record<string, Tool[]> = {
   gmail:           EMAIL_TOOLS,
   outlook:         EMAIL_TOOLS,
   google_calendar: CALENDAR_TOOLS,
   toast:           POS_TOOLS,
   r365:            FINANCE_TOOLS,
+  spain_autonomo:  SPAIN_TOOLS,
 };
 
 export function getToolsForIntegrations(integrationIds: string[]): Tool[] {
@@ -459,6 +472,13 @@ export async function executeTool(
   _personId?: string,
 ): Promise<any> {
   switch (toolName) {
+
+    // ── Spain Autónomo ───────────────────────────────────────────────────────
+    case 'spain_cert_status': {
+      const cert = await getSpainCertStatus(tenantId);
+      if (!cert) return { connected: false, message: 'No Spanish certificate uploaded yet. Upload your .p12 to unlock AEAT.' };
+      return { connected: true, ...cert };
+    }
 
     // ── Email tools ──────────────────────────────────────────────────────────
 

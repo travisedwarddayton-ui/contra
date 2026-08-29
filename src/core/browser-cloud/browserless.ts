@@ -15,7 +15,8 @@ import { chromium, type Browser } from 'playwright-core';
 import { randomUUID } from 'node:crypto';
 import type { BrowserCloudProvider, BrowserSession } from './index.js';
 
-const BROWSERLESS_URL = process.env.BROWSERLESS_URL ?? 'ws://browserless:3000';
+// Read lazily at call time — module-load runs before dotenv populates env.
+const browserlessUrl = () => process.env.BROWSERLESS_URL ?? 'ws://browserless:3000';
 const IDLE_MS         = 10 * 60_000;   // 10 minutes — generous for slow logins / MFA prompts
 const REAP_INTERVAL   = 60_000;
 
@@ -47,7 +48,7 @@ async function createBrowserlessSession(opts: {
   startReaper();
   // connectOverCDP gives us a Browser whose pages we drive via Playwright;
   // the underlying Chromium runs in the browserless container.
-  const browser: Browser = await chromium.connectOverCDP(BROWSERLESS_URL);
+  const browser: Browser = await chromium.connectOverCDP(browserlessUrl());
   const sessionId = randomUUID();
   const sess: InternalSession = {
     sessionId,

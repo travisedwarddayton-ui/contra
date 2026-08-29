@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Spanish Tax Health Check</title>
+<style>
+  :root { --ink:#1a1a2e; --muted:#6b7280; --line:#eaeaef; --brand:#c0392b; --ok:#16a34a; --warn:#d97706; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:#f6f6f9; }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 28px 18px 80px; }
+  .hero { text-align:center; margin: 12px 0 28px; }
+  .hero h1 { font-size: 26px; margin: 0 0 6px; }
+  .hero p { color:var(--muted); margin:0; font-size:15px; }
+  .flag { font-size: 30px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:16px; box-shadow:0 1px 3px rgba(0,0,0,.04); }
+  .step { display:flex; align-items:center; gap:10px; font-weight:700; font-size:15px; margin-bottom:14px; }
+  .num { width:26px; height:26px; border-radius:50%; background:var(--ink); color:#fff; display:grid; place-items:center; font-size:13px; flex:none; }
+  .num.done { background:var(--ok); }
+  label { display:block; font-size:12px; color:var(--muted); margin-bottom:4px; }
+  input, select { width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:9px; font-size:14px; margin-bottom:12px; background:#fff; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  button { background:var(--ink); color:#fff; border:0; border-radius:9px; padding:11px 18px; font-size:14px; font-weight:600; cursor:pointer; }
+  button.primary { background:var(--brand); }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .status { font-size:13px; margin-left:10px; }
+  .muted { color:var(--muted); font-size:12px; }
+  .savings { text-align:center; padding:8px 0 4px; }
+  .savings .big { font-size:40px; font-weight:800; color:var(--ok); }
+  .lever { border:1px solid var(--line); border-left:4px solid var(--ok); border-radius:10px; padding:14px 16px; margin-bottom:12px; }
+  .lever .t { font-weight:700; font-size:15px; }
+  .lever .d { font-size:13px; color:#444; margin:4px 0; line-height:1.45; }
+  .lever .save { font-weight:800; color:var(--ok); font-size:16px; }
+  .lever .law { font-size:11px; color:var(--muted); margin-top:6px; }
+  .hidden { display:none; }
+  a.login { color:var(--brand); }
+  .spinner { display:inline-block; width:16px; height:16px; border:2px solid #ddd; border-top-color:var(--brand); border-radius:50%; animation:spin .8s linear infinite; vertical-align:middle; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <div class="flag">🇪🇸</div>
+    <h1>Spanish Tax Health Check</h1>
+    <p>Import Holded → we compare it against Spanish tax law → see what you're overpaying.</p>
+  </div>
+
+  <div id="auth-banner" class="card hidden" style="text-align:center">
+    <div style="font-weight:700;font-size:15px;margin-bottom:4px">Sign in to run your health check</div>
+    <div class="muted" style="margin-bottom:14px">Your Holded data and tax profile stay private to your account.</div>
+    <a href="/auth/google" style="display:inline-flex;align-items:center;gap:10px;background:#fff;border:1px solid #dadce0;border-radius:9px;padding:11px 20px;color:#3c4043;font-weight:600;text-decoration:none;font-size:14px">
+      <svg width="18" height="18" viewBox="0 0 48 48"><path fill="#4285F4" d="M45.12 24.5c0-1.56-.14-3.06-.4-4.5H24v8.51h11.84c-.51 2.75-2.06 5.08-4.39 6.64v5.52h7.11c4.16-3.83 6.56-9.47 6.56-16.17z"/><path fill="#34A853" d="M24 46c5.94 0 10.92-1.97 14.56-5.33l-7.11-5.52c-1.97 1.32-4.49 2.1-7.45 2.1-5.73 0-10.58-3.87-12.31-9.07H4.34v5.7C7.96 41.07 15.4 46 24 46z"/><path fill="#FBBC05" d="M11.69 28.18C11.25 26.86 11 25.45 11 24s.25-2.86.69-4.18v-5.7H4.34A21.99 21.99 0 0 0 2 24c0 3.55.85 6.91 2.34 9.88l7.35-5.7z"/><path fill="#EA4335" d="M24 10.75c3.23 0 6.13 1.11 8.41 3.29l6.31-6.31C34.91 4.18 29.93 2 24 2 15.4 2 7.96 6.93 4.34 14.12l7.35 5.7c1.73-5.2 6.58-9.07 12.31-9.07z"/></svg>
+      Sign in with Google</a>
+    <div class="muted" style="margin-top:12px"><a class="login" href="/dev/login">Continue without Google (dev)</a></div>
+  </div>
+
+  <!-- Step 1 — Holded -->
+  <div class="card">
+    <div class="step"><span class="num" id="s1n">1</span> Connect Holded</div>
+    <p class="muted" style="margin-top:-6px">A secure window opens to Holded. Sign in the way you normally do — including <b>“Continue with Google”</b>. We handle the rest automatically — no API keys, nothing to copy.</p>
+    <button id="connect">Connect Holded</button>
+    <span id="s1status" class="status"></span>
+  </div>
+
+  <!-- Step 2 — Régimen -->
+  <div class="card">
+    <div class="step"><span class="num" id="s2n">2</span> Confirm your tax regime</div>
+    <p class="muted" style="margin-top:-6px">AEAT hides this behind a signed certificate, so confirm it once.</p>
+    <div class="row">
+      <div><label>Régimen IRPF</label>
+        <select id="rg-irpf">
+          <option value="">— select —</option>
+          <option>Estimación directa simplificada</option>
+          <option>Estimación directa normal</option>
+          <option>Estimación objetiva (módulos)</option>
+          <option>Régimen especial impatriados (Beckham — Modelo 151)</option>
+        </select></div>
+      <div><label>Régimen IVA</label>
+        <select id="rg-iva">
+          <option value="">— select —</option>
+          <option>Régimen general</option>
+          <option>Recargo de equivalencia</option>
+          <option>Régimen simplificado (módulos)</option>
+          <option>Exento / no sujeto</option>
+        </select></div>
+    </div>
+    <label>IAE epígrafe</label>
+    <input id="rg-iae" placeholder="e.g. 763 — Programmers" />
+    <button id="savereg">Save regime</button>
+    <span id="s2status" class="status"></span>
+  </div>
+
+  <!-- Step 3 — Analyze -->
+  <div class="card">
+    <div class="step"><span class="num" id="s3n">3</span> Run your health check</div>
+    <button id="analyze" class="primary">Analyze my taxes</button>
+    <span id="s3status" class="status"></span>
+  </div>
+
+  <!-- Report -->
+  <div id="report" class="card hidden">
+    <div class="savings">
+      <div class="muted">Potential annual tax saving we found</div>
+      <div class="big" id="total">€0</div>
+    </div>
+    <div id="levers"></div>
+    <div id="answer" class="muted" style="margin-top:14px;white-space:pre-wrap"></div>
+  </div>
+</div>
+
+<script>
+async function api(path, opts={}) {
+  const res = await fetch(path, { credentials:'same-origin', headers:{'Content-Type':'application/json'}, ...opts });
+  if (res.status === 401) { document.getElementById('auth-banner').classList.remove('hidden'); throw new Error('Not signed in'); }
+  const t = await res.text(); let j; try { j = t ? JSON.parse(t) : {}; } catch { j = { raw:t }; }
+  if (!res.ok) throw new Error(j.reason || j.error || j.message || ('HTTP '+res.status));
+  return j;
+}
+const $ = id => document.getElementById(id);
+const set = (id, html, color) => { const e=$(id); e.innerHTML=html; if(color) e.style.color=color; };
+const eur = n => '€' + (Math.round(Number(n)||0)).toLocaleString('en-US');
+
+// prefill régimen
+(async()=>{ try{ const i=await api('/api/integrations/spain_autonomo/profile-input'); if(i.regimenIrpf)$('rg-irpf').value=i.regimenIrpf; if(i.regimenIva)$('rg-iva').value=i.regimenIva; if(i.iaeEpigrafe)$('rg-iae').value=i.iaeEpigrafe; }catch{} })();
+
+// Agentic connect (Plaid-style): a hosted browser opens to Holded; the user
+// signs in (incl. Google); the agent finds/creates the API key automatically.
+$('connect').onclick = () => {
+  const popup = window.open('about:blank', 'contra-holded', 'width=1280,height=900');
+  if (!popup) { set('s1status','Pop-up blocked — allow pop-ups for this site and retry.','#d97706'); return; }
+  popup.document.write('<div style="font-family:-apple-system,sans-serif;padding:48px;text-align:center;color:#444"><div style="font-size:16px;font-weight:600">Opening Holded sign-in…</div><div style="color:#888;margin-top:8px">Sign in normally — Google is fine. We connect your account and close this window.</div></div>');
+  set('s1status','<span class="spinner"></span> Opening Holded sign-in…');
+  const onMsg = (e) => {
+    if (e.origin !== location.origin) return;
+    const m = e.data; if (!m || m.type !== 'contra-remote-browser') return;
+    window.removeEventListener('message', onMsg);
+    if (m.ok) { set('s1status','✓ Connected — your data is syncing','#16a34a'); $('s1n').classList.add('done'); }
+    else { set('s1status','✗ ' + (m.error || 'Could not connect'),'#dc2626'); }
+  };
+  window.addEventListener('message', onMsg);
+  api('/api/integrations/holded/remote-browser/start', { method:'POST', body:'{}' })
+    .then(res => {
+      if (res.status === 'remote-browser-ready' && res.popupUrl) popup.location.href = res.popupUrl;
+      else { try{popup.close();}catch{}; set('s1status','✗ ' + (res.error || 'Could not start'),'#dc2626'); }
+    })
+    .catch(err => { try{popup.close();}catch{}; set('s1status','✗ ' + err.message,'#dc2626'); });
+};
+
+$('savereg').onclick = async () => {
+  set('s2status','<span class="spinner"></span> Saving…');
+  try {
+    await api('/api/integrations/spain_autonomo/profile-input', { method:'POST', body: JSON.stringify({
+      regimenIrpf:$('rg-irpf').value, regimenIva:$('rg-iva').value, iaeEpigrafe:$('rg-iae').value })});
+    set('s2status','✓ Saved','#16a34a'); $('s2n').classList.add('done');
+  } catch(e){ set('s2status','✗ '+e.message,'#dc2626'); }
+};
+
+$('analyze').onclick = async () => {
+  set('s3status','<span class="spinner"></span> Comparing your data to Spanish tax law…');
+  $('analyze').disabled = true;
+  try {
+    const r = await api('/api/agents/spain-tax/optimise', { method:'POST', body: JSON.stringify({ periodYear:new Date().getFullYear()-1 }) });
+    renderReport(r);
+    set('s3status','✓ Done — '+(r.factsIngested||0)+' records analysed','#16a34a'); $('s3n').classList.add('done');
+  } catch(e){
+    set('s3status','✗ '+e.message,'#dc2626');
+    if (/holded|data|facts/i.test(e.message)) set('s3status','✗ No Holded data yet — connect Holded (step 1) and give it a moment to sync.','#d97706');
+  } finally { $('analyze').disabled = false; }
+};
+
+function renderReport(r) {
+  const plan = r.plan || r;
+  const ranked = plan.ranked || plan.levers || [];
+  const human = id => String(id||'Lever').replace(/^LEVER\./,'').replace(/\./g,' · ').replace(/_/g,' ');
+  let total = 0;
+  // sort: biggest saving (most-negative quota delta) first
+  const sorted = ranked.slice().sort((a,b)=> (Number(a.delta_quota_eur)||0) - (Number(b.delta_quota_eur)||0));
+  const html = sorted.map(l => {
+    const dq = Number(l.delta_quota_eur ?? 0);
+    const save = dq < 0 ? -dq : 0;               // negative quota delta ⇒ you pay less ⇒ a saving
+    total += save;
+    const name = l.name || human(l.lever_id);
+    const assum = Array.isArray(l.assumptions) ? l.assumptions.join(' · ') : (l.assumptions || '');
+    const descRaw = l.description || assum;
+    const desc = descRaw.length > 320 ? descRaw.slice(0, 320).replace(/\s+\S*$/, '') + '…' : descRaw;
+    const law = (Array.isArray(l.citations) ? l.citations : []).join(' · ');
+    const risk = l.risk ? ` · risk: ${esc(l.risk)}` : '';
+    const deadline = l.deadline_iso ? ` · before ${esc(String(l.deadline_iso).slice(0,10))}` : '';
+    return `<div class="lever" style="border-left-color:${save>0?'#16a34a':'#9ca3af'}">
+      <div class="t">${esc(name)}</div>
+      ${desc?`<div class="d">${esc(desc)}</div>`:''}
+      ${save>0 ? `<div class="save">${eur(save)}/yr</div>`
+               : `<div class="muted" style="font-size:12px">No saving at current data${risk}${deadline}</div>`}
+      ${law?`<div class="law">📖 ${esc(law)}</div>`:''}</div>`;
+  }).join('');
+  $('total').textContent = eur(total);
+  $('levers').innerHTML = html || '<div class="muted">No applicable levers for your current data + regime. Connect more Holded data for a fuller picture.</div>';
+  $('answer').textContent = plan.answer_md || '';
+  $('report').classList.remove('hidden');
+  $('report').scrollIntoView({ behavior:'smooth', block:'start' });
+}
+function esc(s){ return String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+</script>
+</body>
+</html>

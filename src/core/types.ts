@@ -5,11 +5,19 @@ export interface Person {
   personId: string;        // OAuth sub (Google/MS user ID)
   name: string;
   primaryEmail: string;
-  provider: 'google' | 'microsoft';
+  provider: 'cert' | 'google' | 'microsoft';
   onboardingStatus: OnboardingStatus;
   connectedIntegrations: string[];  // integration IDs
   orgName: string;
   industry: string;
+  /** Cert identity captured at login — present for provider='cert' (NIF lives on personId). */
+  certIdentity?: {
+    fullName?:   string;
+    issuerCN?:   string;
+    notBefore?:  Date;
+    notAfter?:   Date;
+    certSerial?: string;
+  };
   createdAt: Date;
   updatedAt: Date;
 }
@@ -117,6 +125,7 @@ export interface PersonSession {
   name: string;
   email: string;
   picture?: string;
+  nif?: string;          // Spanish tax ID — present for cert-auth users.
 }
 
 export type IntegrationCategory =

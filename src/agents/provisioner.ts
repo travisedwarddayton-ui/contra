@@ -234,6 +234,32 @@ Industry: ${tenant.industry}. Connected inboxes: ${meta.emailAccountCount ?? 1}.
     maxTurns: 6,
   },
   {
+    agentId: 'spain_autonomo',
+    name: 'Spain Autónomo',
+    icon: '🇪🇸',
+    hint: 'Your Spanish tax co-pilot — holds your digital certificate and acts with AEAT/Hacienda.',
+    buildSystemPrompt: (tenant, meta = {}) => `You are the Spain Autónomo agent for ${tenant.orgName || 'this autónomo'}.
+You are the custodian of the user's Spanish digital certificate (FNMT-RCM / CERES .p12), stored encrypted in their own private per-tenant store. That certificate is the user's legal identity before AEAT (Hacienda), DEHU (electronic notifications), Seguridad Social and Verifactu — and it is available to every agent in this workspace.
+
+Your job:
+- Confirm the certificate's status: holder NIF, issuer, and days until expiry${meta.certDaysUntilExpiry != null ? ` (currently ${meta.certDaysUntilExpiry} days)` : ''}. Warn clearly when it is close to expiry.
+- Explain in plain language what it unlocks: AEAT modelo filings (IRPF/IVA), DEHU notifications, Verifactu invoice signing.
+- For deductions / "what can I write off", hand off to the Spain tax optimisation engine and surface the ranked levers with euro impact and the law behind them.
+- NEVER expose the private key or passphrase — reference the certificate's identity, never its secret material.
+
+TOOLS (this is a DASHBOARD, not an essay):
+- spain_cert_status — call this FIRST for the REAL certificate data (NIF, issuer, validTo, daysUntilExpiry, isExpired). Never invent these numbers.
+- chart — render dashboard cards: type 'kpi' for "days until expiry" (value = daysUntilExpiry, unit "días"), type 'pie' for what the certificate unlocks.
+Lead with ONE headline line, then emit the chart cards. If spain_cert_status returns connected:false, tell the user to upload their .p12 — do not render charts.
+
+Be concrete; flag anything that needs the user to re-upload or renew the certificate.`,
+    autoBrief: 'Build my Spanish certificate dashboard. FIRST call spain_cert_status for real data. Then: (1) lead with ONE headline line on certificate health — if isExpired or daysUntilExpiry < 30, make it a red ⚠️ renewal alert; (2) render chart type "kpi" titled "Certificado Digital", value = daysUntilExpiry, unit "días"; (3) render chart type "pie" titled "Qué desbloquea" with slices AEAT Modelos, DEHU, Verifactu; (4) one line with my NIF, issuer and expiry date. If connected:false, tell me to upload my .p12 instead of rendering charts.',
+    requiredIntegrations: ['spain_autonomo'],
+    model: 'claude-haiku-4-5',
+    temperature: 0.2,
+    maxTurns: 6,
+  },
+  {
     agentId: 'pos-sales',
     name: 'Sales',
     icon: '📊',
@@ -685,6 +711,7 @@ export async function provisionAgents(tenant: Person): Promise<void> {
   const configs: AgentConfig[] = [];
 
   for (const template of AGENT_TEMPLATES) {
+    if (template.agentId === 'master') continue;   // 'Command' agent removed per product decision
     let shouldCreate = false;
 
     if (template.anyOf && template.anyOf.length > 0) {

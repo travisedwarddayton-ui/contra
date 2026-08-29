@@ -14,6 +14,14 @@ import {
 } from './server/remote-browser.js';
 import { attachDocumentChatRoutes } from './server/document-chat.js';
 import { attachCalendarViewRoutes } from './server/calendar-view.js';
+import { attachSpainTaxViewRoutes } from './server/spain-tax-view.js';
+import { attachDevLoginRoutes } from './server/dev-login.js';
+import { attachGmailViewRoutes } from './server/gmail-view.js';
+import { attachSpainAutonomoRoutes } from './server/spain-autonomo-view.js';
+import { attachCertLoginRoutes } from './server/cert-login.js';
+import { composioEnabled, composioAddInboxLink, finalizeComposioInbox } from './agents/gmail/connect.js';
+import { composioSupports, composioConnectLink, finalizeComposioIntegration } from './integrations/composio/connect.js';
+import type { TenantId } from './core/types/branded.js';
 import { attachWhatsAppConnectRoutes } from './server/whatsapp-connect.js';
 import {
   loadConversation,
@@ -574,10 +582,45 @@ attachDocumentChatRoutes(app);
 // the user manually picking emails. See server/calendar-view.ts.
 attachCalendarViewRoutes(app);
 attachWhatsAppConnectRoutes(app);
+attachSpainTaxViewRoutes(app);
+attachDevLoginRoutes(app);
+attachGmailViewRoutes(app);
+attachSpainAutonomoRoutes(app);
+attachCertLoginRoutes(app);
 
 app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
   const { id } = req.params;
   const tenantId = tenantIdFromSession(req);
+
+  // ---- Spain Autónomo (upload the per-tenant Spanish digital certificate) --
+  if (id === 'spain_autonomo') {
+    return res.json({
+      status: 'cert-required',
+      certPrompt: {
+        optional:    false,
+        postPath:    '/api/integrations/spain_autonomo/cert',
+        heading:     'Upload your Spanish digital certificate',
+        description: 'Upload your FNMT-RCM / CERES certificate (.p12 / .pfx) and its passphrase. It is stored encrypted in your own private store and lets the agents act on your behalf with AEAT/Hacienda, DEHU and Verifactu.',
+        fields: [
+          { key: 'pfxBase64',  label: 'Certificate file (.p12 / .pfx)', type: 'file',     accept: '.p12,.pfx', required: true, encoding: 'base64' },
+          { key: 'passphrase', label: 'Certificate passphrase',         type: 'password',                       required: true },
+        ],
+      },
+    });
+  }
+
+  // ---- Composio-managed OAuth (Google Calendar / Outlook / Gmail) --------
+  // One-click managed sign-in — no GOOGLE_CLIENT_ID / MICROSOFT_CLIENT_ID.
+  if (composioSupports(id)) {
+    try {
+      const base = process.env.BASE_URL ?? `http://localhost:${process.env.PORT ?? 3200}`;
+      const authUrl = await composioConnectLink(id, String(tenantId), `${base}/api/integrations/${id}/composio/callback`);
+      return res.json({ status: 'oauth-required', authUrl });
+    } catch (err: any) {
+      console.error(`[api/integrations/${id}/connect] composio:`, err.message);
+      return res.status(500).json({ error: err.message || 'Composio connect failed' });
+    }
+  }
 
   // ---- Outlook (leverages existing tenant Microsoft OAuth) ---------------
   if (id === 'outlook') {
@@ -844,6 +887,21 @@ app.post('/api/integrations/:id/connect', requireAuthApi, async (req, res) => {
  * it in the tenant's mcporter.json, schedule the refresh, and bounce
  * the user back to the dashboard.
  */
+// Composio redirects the browser here after the user authorizes (Calendar / Outlook / Gmail).
+app.get('/api/integrations/:id/composio/callback', requireAuth, async (req, res) => {
+  const { id } = req.params;
+  const tenantId = req.session.user?.tenantId;
+  if (!tenantId) return res.redirect('/?error=unauthorized');
+  if (!composioSupports(id)) return res.redirect('/dashboard.html?accounts=error');
+  try {
+    const r = await finalizeComposioIntegration(id, String(tenantId));
+    return res.redirect(`/dashboard.html?accounts=${r.ok ? 'connected' : 'error'}`);
+  } catch (err: any) {
+    console.error(`[api/integrations/${id}/composio/callback]`, err.message);
+    return res.redirect('/dashboard.html?accounts=error');
+  }
+});
+
 app.get('/api/integrations/:id/oauth/callback', requireAuth, async (req, res) => {
   const { id } = req.params;
   const tenantId = tenantIdFromSession(req);
@@ -1022,13 +1080,33 @@ app.get('/api/accounts', requireAuthApi, async (req, res) => {
   }
 });
 
-app.get('/api/accounts/gmail/add', requireAuthApi, (req, res) => {
+app.get('/api/accounts/gmail/add', requireAuthApi, async (req, res) => {
   try {
+    // Composio-managed Gmail (no GOOGLE_CLIENT_ID / app verification needed).
+    if (composioEnabled()) {
+      const tenantId = String(req.session.user!.tenantId);
+      const base = process.env.BASE_URL ?? `http://localhost:${process.env.PORT ?? 3200}`;
+      const authUrl = await composioAddInboxLink(tenantId, `${base}/api/accounts/gmail/composio/callback`);
+      return res.json({ authUrl });
+    }
+    // Fallback: native Google OAuth add-inbox (requires GOOGLE_CLIENT_ID).
     const authUrl = getGoogleAddInboxAuthUrl(req.session);
     res.json({ authUrl });
   } catch (err: any) {
     console.error('[api/accounts/gmail/add]', err.message);
     res.status(500).json({ error: err.message || 'Failed to start add-inbox flow' });
+  }
+});
+
+// Composio redirects the browser here after the user authorizes Gmail.
+app.get('/api/accounts/gmail/composio/callback', requireAuthApi, async (req, res) => {
+  try {
+    const tenantId = req.session.user!.tenantId as unknown as TenantId;
+    const r = await finalizeComposioInbox(tenantId);
+    res.redirect(`/dashboard.html?accounts=${r.ok ? 'add-inbox' : 'error'}`);
+  } catch (err: any) {
+    console.error('[gmail/composio/callback]', err.message);
+    res.redirect('/dashboard.html?accounts=error');
   }
 });
 

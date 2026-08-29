@@ -5,7 +5,12 @@ import { parseMcpToolName } from './mcp-tools.js';
 import { callToolForTenant } from '../core/agents/mcp.js';
 import type { TenantId } from '../core/types/branded.js';
 
-const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+// When ANTHROPIC_BASE_URL is set (the local anthropic→openai proxy), the agent
+// loop runs on the local qwen3-30b with no cloud key.
+const anthropic = new Anthropic({
+  apiKey: process.env.ANTHROPIC_API_KEY || 'local',
+  baseURL: process.env.ANTHROPIC_BASE_URL || undefined,
+});
 /** Floor on tool turns when an agent template forgot to set maxTurns
  *  or set something pathological. Per-agent maxTurns from the template
  *  takes precedence — OCEAN uses 16, CFO dashboard agents will need more. */
